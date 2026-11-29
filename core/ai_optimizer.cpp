@@ -200,9 +200,25 @@ OptimizeResult optimize_route(
     // The first n entries all evaluate the same moved polygon. Retain every
     // slot and its individual contribution to momentum, in native table order.
     const size_t repeated_baselines = writable_match_cache ? 0 : n - 1;
-    const size_t evaluations = num_cands - repeated_baselines;
-    TrainingThreadTuner tuner(std::min(fixed_workers ? fixed_workers : logical, static_cast<int>(evaluations)),
-                              fixed_workers ? 0 : opts.train_times);
+    std::vector<size_t> evaluation_order;
+    evaluation_order.reserve(num_cands - repeated_baselines);
+    evaluation_order.push_back(0);
+    if (p_cur.car_type == 5 && !writable_match_cache) {
+        // Nearby perturbations are more likely to share a prefix in the
+        // roller envelope cache. Scores still use the original table slots.
+        const size_t negative_begin = n + (n - 1);
+        for (size_t positive = n; positive < negative_begin; ++positive) {
+            evaluation_order.push_back(positive);
+            evaluation_order.push_back(positive + (n - 1));
+        }
+    } else {
+        for (size_t c = repeated_baselines + 1; c < num_cands; ++c) {
+            evaluation_order.push_back(c);
+        }
+    }
+    TrainingThreadTuner tuner(
+        std::min(fixed_workers ? fixed_workers : logical, static_cast<int>(evaluation_order.size())),
+        fixed_workers ? 0 : opts.train_times);
     QThreadPool pool;
     std::vector<QFuture<void>> worker_tasks;
     int last_workers = 0;
@@ -297,8 +313,8 @@ OptimizeResult optimize_route(
             std::vector<Vec2> local_cand = base_moved;
             while (!cancel_flag || !cancel_flag->load(std::memory_order_relaxed)) {
                 const size_t job = next_evaluation.fetch_add(1, std::memory_order_relaxed);
-                if (job >= evaluations) break;
-                const size_t c = job == 0 ? 0 : job + repeated_baselines;
+                if (job >= evaluation_order.size()) break;
+                const size_t c = evaluation_order[job];
                 int idx = cand_table[c].index;
                 double amp = cand_table[c].amplitude;
                 Vec2 orig = local_cand[idx];
