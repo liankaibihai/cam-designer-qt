@@ -160,6 +160,18 @@ void curves_and_intersections() {
 }
 
 void checkpoint_modes() {
+    cam::RouteParams sparse;
+    sparse.active_checkpoints = {{-1,0},{5,3},{20,4}};
+    const auto missed = cam::match_checkpoints({{0,0},{10,0}}, sparse);
+    check(missed.dists.size() == 3, "missing checkpoint distances");
+    near(missed.dists[0], 1.0, 1e-12, "starting sensor offset must count");
+    near(missed.dists[1], 3.0, 1e-12, "unvisited intermediate checkpoint counted as a hit");
+    near(missed.dists[2], std::hypot(10.0,4.0), 1e-12, "finish is anchored at the end of the route");
+    sparse.cp_match_mode = 2;
+    sparse.active_checkpoints = {{0,0},{24,0},{6,0},{30,0}};
+    const auto reversed = cam::match_checkpoints({{0,0},{10,0},{20,0},{30,0}}, sparse);
+    check(reversed.arc_positions[1] < reversed.arc_positions[2] && reversed.dists[1] + reversed.dists[2] > 0,
+          "individually nearest visits in reverse order cannot both count as hits");
     const std::vector<cam::Vec2> path{{0,0},{1,0},{2,0},{3,0},{3,1},{2,1},{1,1},{0,1}};
     cam::RouteParams params;
     params.active_checkpoints = {{0,0},{1.7,1},{0,1}};
@@ -194,6 +206,62 @@ void checkpoint_modes() {
     auto repaired = cam::match_checkpoints({{0,0},{0,2},{2,1},{2,1},{2,1},{1,1},{3,1},{1,3},{2,0}},params);
     check(repaired.matched_indices[3] == 7, "mode 4 monotonic repair");
     near(repaired.dists[3],std::sqrt(0.1),1e-12,"repaired distance");
+}
+
+void straight_route_training() {
+    cam::RouteParams p;
+    p.segments_num = 5;
+    p.bezier_index = 3;
+    p.i_total = 1.2;
+    p.sensor_offset = {0,0};
+    p.driving_offset = {0,-20};
+    p.active_checkpoints = {{0,0},{60,0},{240,0},{300,0}};
+    p.active_weights.assign(4, 10);
+    std::vector<cam::Vec2> controls{{0,0},{50,0},{100,0},{140,38},{180,-30},{215,0},{260,0},{300,0}};
+    cam::AiOptions opts;
+    opts.prefer_short_route = true;
+    opts.train_times = 100;
+    opts.worker_threads = 1;
+    cam::RouteParams check_params = p;
+    check_params.segments_num = 50;
+    check_params.extrap_order = cam::extrapolation_order(50, p.bezier_index);
+    check_params.cp_match_mode = 2;
+    const auto seed = cam::evaluate_candidate_with_retry(controls, check_params, p.i_total);
+    check(seed.cum_driving_arc_mm.back() > 300.1, "test needs a detour");
+    double last_length = seed.cum_driving_arc_mm.back();
+    int published = 0;
+    auto verified = controls;
+    const auto solution = cam::optimize_route(controls, {}, p, opts, [&](const auto& progress) {
+        check(progress.segments_num == check_params.segments_num, "preview uses a different grid from acceptance");
+        const auto geometry = cam::evaluate_candidate_with_retry(progress.current_control, check_params, p.i_total);
+        const double length = geometry.cum_driving_arc_mm.back();
+        check(length <= last_length + 1e-8, "training lengthened a feasible straight course");
+        check(geometry.cp_dists.size() == seed.cp_dists.size(), "training skipped a target");
+        for (size_t j = 0; j < seed.cp_dists.size(); ++j)
+            check(geometry.cp_dists[j] <= seed.cp_dists[j] + 1.01e-7, "training lost an individual target");
+        verified = progress.current_control;
+        last_length = length;
+        ++published;
+    });
+    check(published == opts.train_times && verified == solution.final_control, "unvalidated route returned to the caller");
+    near(last_length, 300.0, 1e-7, "collinear targets should admit the straight-line distance");
+    const auto straight = cam::evaluate_candidate_with_retry(verified, check_params, p.i_total);
+    near(straight.max_cp_dist, 0.0, 1e-7, "straight route must still visit every target");
+
+    p.active_checkpoints = {{0,0},{150,40},{300,0}};
+    p.active_weights.assign(3, 10);
+    opts.train_times = 15;
+    check_params.active_checkpoints = p.active_checkpoints;
+    check_params.active_weights = p.active_weights;
+    const auto repaired = cam::optimize_route(verified, {}, p, opts, [&](const auto& progress) {
+        const auto trial = cam::evaluate_candidate_with_retry(progress.current_control, check_params, p.i_total);
+        check(trial.cp_dists.size() == 3 && trial.cp_dists.front() <= 1.01e-7 && trial.cp_dists.back() <= 1.01e-7,
+              "correcting the missed middle target lost an already-hit endpoint");
+    });
+    const auto reached = cam::evaluate_candidate_with_retry(repaired.final_control, check_params, p.i_total);
+    check(reached.cp_dists.size() == 3 && reached.cp_dists[1] < 5.0 &&
+          reached.cp_dists.front() < 1e-7 && reached.cp_dists.back() < 1e-7,
+          "a straight seed must be able to lengthen to reach an off-axis checkpoint");
 }
 
 void training_thread_selection() {
@@ -359,6 +427,7 @@ int main(int argc, char** argv) {
         return_curve_sample_count();
         curves_and_intersections();
         checkpoint_modes();
+        straight_route_training();
         training_thread_selection();
         profile_scores();
     } catch (const std::exception& e) {

@@ -3,6 +3,7 @@
 #include "core/forward_scoring.h"
 #include "core/project_io.h"
 #include "core/reverse_export.h"
+#include "core/route_refinement.h"
 #include "gui/cam_profile_widget.h"
 #include "gui/camx_io.h"
 #include "gui/steer_plot_widget.h"
@@ -10,6 +11,7 @@
 #include "gui/ui_style.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
@@ -566,7 +568,17 @@ void MainWindow::setupUi() {
         training_threads_->setSuffix(QStringLiteral(" 线程"));
         training_threads_->setToolTip(QStringLiteral("自动模式在训练中比较候选计算耗时，选择线程数。也可指定固定线程数。"));
         all_input_widgets_.push_back(training_threads_);
-        tlay->addWidget(makeTopCard(QStringLiteral("训练参数"), body, training_threads_), 3);
+        auto* settings = new QWidget(body);
+        auto* row = new QHBoxLayout(settings);
+        row->setContentsMargins(0, 0, 0, 0);
+        short_route_ = new QCheckBox(QStringLiteral("短路线"), settings);
+        short_route_->setObjectName(QStringLiteral("preferShortRoute"));
+        short_route_->setChecked(true);
+        short_route_->setToolTip(QStringLiteral("按顺序核对每个打卡点的传感器偏差，缩短主动轮路线。取消勾选可使用原版综合评分搜索。"));
+        all_input_widgets_.push_back(short_route_);
+        row->addWidget(short_route_);
+        row->addWidget(training_threads_);
+        tlay->addWidget(makeTopCard(QStringLiteral("训练参数"), body, settings), 3);
     }
 
     // --- Card 4: AI 权重（1–10，越大越优先） (stretch 4, 6x5 grid matching FUN_140022260) ---
@@ -1611,7 +1623,12 @@ void MainWindow::onStartAi() {
     }
     CamProject training = state_.project;
     prepare_ai_training(training);
-    const auto initial = evaluate_forward_with_retry(training.control_points, build_route_params(training));
+    const RouteParams snap_params = build_route_params(training);
+    if (short_route_->isChecked())
+        training.segments_num = short_route_segments(snap_params.segments_num, training.control_points.size());
+    auto display_params = build_route_params(training);
+    if (short_route_->isChecked()) display_params.cp_match_mode = 2;
+    const auto initial = evaluate_forward_with_retry(training.control_points, display_params);
     if (!initial.geometry_error.empty()) {
         appendLog("无法启动 AI 设计：" + initial.geometry_error, "warning");
         return;
@@ -1644,8 +1661,8 @@ void MainWindow::onStartAi() {
     appendLog("开始 AI 优化...", "busy");
 
     const CamProject snap_proj = state_.project;
-    const RouteParams snap_params = build_route_params(snap_proj);
     AiOptions snap_opts = build_ai_options(snap_proj);
+    snap_opts.prefer_short_route = short_route_->isChecked();
     snap_opts.worker_threads = training_threads_->value();
     std::string autosave_base;
     if (!state_.project_path.empty()) {

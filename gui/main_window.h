@@ -16,6 +16,7 @@
 #include <thread>
 
 class QCloseEvent;
+class QCheckBox;
 class QComboBox;
 class QEvent;
 class QFrame;
@@ -129,6 +130,7 @@ private:
     // Header
     QLabel* sim_status_label_ = nullptr;
     QSpinBox* training_threads_ = nullptr;
+    QCheckBox* short_route_ = nullptr;
 
     // Card 1: 按钮
     QPushButton* create_btn_ = nullptr;

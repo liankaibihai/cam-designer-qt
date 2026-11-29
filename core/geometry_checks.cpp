@@ -310,10 +310,12 @@ CheckpointMatchResult match_checkpoints(
     const double eps = std::max(1e-9, length * 1e-6);
     res.matched_indices.assign(m, n - 1);
     res.matched_indices.front() = 0;
-    res.dists.assign(m, 0.0);
+    res.dists.assign(m, std::numeric_limits<double>::infinity());
     res.dists_sq.assign(m, 0.0);
     res.arc_positions.assign(m, 0.0);
     res.proj_points.assign(m, sensor_path.front());
+    res.dists_sq.front() = (cps.front() - sensor_path.front()).norm2();
+    res.dists.front() = std::sqrt(res.dists_sq.front());
     if (m > 1) {
         res.dists.back() = (cps.back() - sensor_path.back()).norm();
         res.dists_sq.back() = (cps.back() - sensor_path.back()).norm2();
@@ -345,7 +347,7 @@ CheckpointMatchResult match_checkpoints(
     auto enrich = [&] {
         // The scan records the vertex and distance to its better adjacent edge.
         // The native projection arrays independently use the outgoing edge.
-        for (int k = 0; k < m; ++k) {
+        for (int k = 1; k + 1 < m; ++k) {
             auto p = project(k, std::clamp(res.matched_indices[k], 0, last_seg));
             res.dists_sq[k] = p.dist_sq;
             res.arc_positions[k] = p.arc_pos;
@@ -355,7 +357,7 @@ CheckpointMatchResult match_checkpoints(
     auto legacy = [&] {
         auto distance = params.cp_point_to_line_mode ? point_to_line_dist : point_to_segment_dist;
         int k = 1;
-        for (int i = 2; i < n && k < m; ++i) {
+        for (int i = 2; i < n && k < m - 1; ++i) {
             if ((cps[k] - sensor_path[i-1]).norm() <= (cps[k] - sensor_path[i]).norm()) {
                 res.dists[k] = std::min(distance(cps[k], sensor_path[i-2], sensor_path[i-1]),
                                         distance(cps[k], sensor_path[i], sensor_path[i-1]));
@@ -363,6 +365,7 @@ CheckpointMatchResult match_checkpoints(
             }
         }
         enrich();
+        return k >= m - 1;
     };
 
     int mode = params.cp_match_mode;
@@ -425,9 +428,11 @@ CheckpointMatchResult match_checkpoints(
             prev_arc = best.arc_pos;
         }
     }
-    if (mode == 0 || mode == 4 || (mode == 3 && params.cp_point_to_line_mode) ||
-        ((mode == 5 || mode == 6) && !cache_hit)) {
-        legacy();
+    const bool use_scan = mode == 0 || mode == 4 || (mode == 3 && params.cp_point_to_line_mode) ||
+        ((mode == 5 || mode == 6) && !cache_hit);
+    // A route that keeps approaching a target may have no local distance minimum.
+    // Match the whole sequence below in that case, including every unvisited target.
+    if (use_scan && legacy()) {
         if (mode == 4 && n > 2) {
             int prev = 0;
             double prev_arc = 0.0;
@@ -451,6 +456,47 @@ CheckpointMatchResult match_checkpoints(
     }
 
     if (m <= 2) return res;
+    if (mode == 2) {
+        // If the individually nearest projections already occur in visit order,
+        // their sum attains the lower bound of the ordered matching problem.
+        // Bound blocks of consecutive segments to avoid projecting every edge.
+        struct Bounds { double xmin, xmax, ymin, ymax; };
+        constexpr int block_size = 32;
+        std::vector<Bounds> blocks;
+        for (int first = 0; first <= last_seg; first += block_size) {
+            const auto a = sensor_path[first];
+            Bounds box{a.x, a.x, a.y, a.y};
+            for (int i = first + 1; i <= std::min(n - 1, first + block_size); ++i) {
+                const auto v = sensor_path[i];
+                box.xmin = std::min(box.xmin, v.x); box.xmax = std::max(box.xmax, v.x);
+                box.ymin = std::min(box.ymin, v.y); box.ymax = std::max(box.ymax, v.y);
+            }
+            blocks.push_back(box);
+        }
+        bool in_order = true;
+        for (int k = 1; k < m - 1; ++k) {
+            SegmentProj best;
+            best.dist_sq = std::numeric_limits<double>::infinity();
+            for (int first = 0; first <= last_seg; first += block_size) {
+                const auto& box = blocks[first / block_size];
+                const auto point = cps[k];
+                const double dx = point.x - std::clamp(point.x, box.xmin, box.xmax);
+                const double dy = point.y - std::clamp(point.y, box.ymin, box.ymax);
+                if (dx * dx + dy * dy > best.dist_sq) continue;
+                for (int i = first; i <= std::min(last_seg, first + block_size - 1); ++i) {
+                    const auto p = project(k, i);
+                    if (p.dist_sq < best.dist_sq) best = p;
+                }
+            }
+            if (!std::isfinite(best.dist_sq) || !(best.arc_pos > res.arc_positions[k - 1] + eps) ||
+                !(best.arc_pos < length - eps)) {
+                in_order = false;
+                break;
+            }
+            save(k, best);
+        }
+        if (in_order) return res;
+    }
     double spacing = length / (m - 1);
     auto window = [&](double center, double radius) {
         return std::make_pair(std::clamp(lower(std::max(0.0,center-radius))-1, 0, last_seg),

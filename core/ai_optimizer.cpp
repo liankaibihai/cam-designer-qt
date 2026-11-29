@@ -3,6 +3,7 @@
 #include "core/curve.h"
 #include "core/forward_scoring.h"
 #include "core/geometry_checks.h"
+#include "core/route_refinement.h"
 #include "core/training_thread_tuner.h"
 
 #include <QThread>
@@ -38,6 +39,15 @@ int environment_workers(int logical) {
             return static_cast<int>(value);
     }
     return 0;
+}
+
+std::array<double, 12> initial_denominators(const ForwardResult& seed, const AiOptions& opts) {
+    auto denom = opts.denom_base;
+    for (size_t i = 0; i < denom.size(); ++i) {
+        if (i == 9) denom[i] = kCrossDenom;
+        else if (std::isfinite(seed.terms[i])) denom[i] = std::max(denom[i], kDynRatio * seed.terms[i]);
+    }
+    return denom;
 }
 
 // ForwardResult + 0x140 in FUN_1400e1b10. This measures the spacing of
@@ -117,7 +127,7 @@ OptimizeResult optimize_route(
     RouteParams p_cur = params;
     p_cur.segments_num = std::max(1, p_cur.segments_num);
     p_cur.active_weights.resize(p_cur.active_checkpoints.size(), 10);
-    if (p_cur.cp_match_mode == 6 && !p_cur.cp_match_cache) {
+    if (!opts.prefer_short_route && p_cur.cp_match_mode == 6 && !p_cur.cp_match_cache) {
         RouteParams baseline = p_cur;
         baseline.cp_match_mode = 0;
         auto seed = evaluate_forward(pts, baseline);
@@ -133,23 +143,20 @@ OptimizeResult optimize_route(
     }
     int init_segs = p_cur.segments_num;
 
-    ForwardResult res0 = evaluate_forward(pts, p_cur);
-    if (!res0.geometry_error.empty()) {
+    std::optional<RouteRefinement> refinement;
+    if (opts.prefer_short_route) {
+        refinement.emplace(p_cur, pts);
+        p_cur.segments_num = refinement->segments();
+        p_cur.extrap_order = extrapolation_order(p_cur.segments_num, p_cur.bezier_index);
+        p_cur.cp_match_mode = 2;
+        p_cur.cp_match_cache.reset();
+    }
+    ForwardResult res0 = refinement ? refinement->geometry() : evaluate_forward(pts, p_cur);
+    if (!res0.geometry_error.empty() || (refinement && !refinement->valid())) {
         return {pts, neg_inf, params.i_total, pts, grad, 0.0, false, false, {neg_inf},
                 OptimizeStopReason::NoFiniteCandidate, grad};
     }
-    std::array<double, 12> denom{};
-    for (size_t i = 0; i < 12; ++i) {
-        double base_d = opts.denom_base[i];
-        double t_val = res0.terms[i];
-        if (i == 9) {
-            denom[i] = kCrossDenom;
-        } else if (std::isfinite(t_val)) {
-            denom[i] = std::max(base_d, kDynRatio * t_val);
-        } else {
-            denom[i] = base_d;
-        }
-    }
+    auto denom = initial_denominators(res0, opts);
 
     double sum_cp0 = 0.0;
     size_t cnt_cp0 = 0;
@@ -171,10 +178,10 @@ OptimizeResult optimize_route(
     std::array<double, 12> cur_expo{};
     // 0x1400fb609 scores the seed before the first round's exponent shift.
     double cur_score = compute_penalty(res0, denom, opts.expo_base, cur_a_cp, 2.0);
-    double best_score = neg_inf;
+    double best_score = refinement ? cur_score : neg_inf;
     std::vector<Vec2> best_pts = pts;
     std::vector<Vec2> best_grad = grad;
-    double i_shared = p_cur.i_total;
+    double i_shared = refinement ? refinement->geometry().i_total_used : p_cur.i_total;
 
     double step0 = std::max(1e-9, opts.gradient_force);
     double step = step0;
@@ -183,6 +190,7 @@ OptimizeResult optimize_route(
     bool stuck_flag = false;
     bool converged = false;
     bool cancelled = false;
+    size_t unchanged_rounds = 0;
     auto stop_reason = OptimizeStopReason::None;
     std::vector<double> history;
     history.reserve(static_cast<size_t>(opts.train_times) + 1);
@@ -233,11 +241,11 @@ OptimizeResult optimize_route(
         const auto previous_pts = pts;
         const auto previous_grad = grad;
         bool did_pulse = false;
-        if (opts.disturb_gap >= 1.0 && std::fmod(static_cast<double>(rnd), opts.disturb_gap) == 0.0) {
+        if (!refinement && opts.disturb_gap >= 1.0 && std::fmod(static_cast<double>(rnd), opts.disturb_gap) == 0.0) {
             std::rotate(shift_pulse.rbegin(), shift_pulse.rbegin() + 1, shift_pulse.rend());
             did_pulse = true;
         }
-        for (size_t i = 0; i < 12; ++i) cur_expo[i] = opts.expo_base[i] + shift_pulse[i];
+        for (size_t i = 0; i < 12; ++i) cur_expo[i] = opts.expo_base[i] + (refinement ? 0.0 : shift_pulse[i]);
 
         if (did_pulse) {
             ForwardResult res_chk = evaluate_forward_with_retry(pts, p_cur, i_shared);
@@ -246,7 +254,11 @@ OptimizeResult optimize_route(
         }
         if ((rnd > 1 || did_pulse) && control_spacing_error(pts) > 2.0) smooth_alpha = opts.smooth_rate;
 
-        if (stuck_flag && step < prev_smooth_step) {
+        if (refinement && unchanged_rounds >= n - 2 && requests && requests->at_local_optimum.load()) {
+            stop_reason = OptimizeStopReason::AtLocalOptimum;
+            break;
+        }
+        if (!refinement && stuck_flag && step < prev_smooth_step) {
             // The desktop wait callback is polled before smoothing a local optimum, from round 3.
             if (rnd > 2 && requests && requests->at_local_optimum.load()) {
                 stop_reason = OptimizeStopReason::AtLocalOptimum;
@@ -302,6 +314,8 @@ OptimizeResult optimize_route(
         auto normals = compute_unit_normals(pts);
         std::vector<double> cand_scores(num_cands, neg_inf);
         std::vector<GuardSummary> cand_guards(opts.guard_enable ? num_cands : 0);
+        const bool shortest_first = refinement && !opts.guard_enable;
+        std::vector<double> route_lengths(shortest_first ? num_cands : 0, std::numeric_limits<double>::infinity());
         std::vector<double> candidate_ratios(num_cands, i_shared);
         const double candidate_step = step;
 
@@ -321,10 +335,19 @@ OptimizeResult optimize_route(
                 if (amp != 0.0) {
                     local_cand[idx] = orig + normals[idx] * (candidate_step * amp);
                 }
-                ForwardResult cr = evaluate_candidate_with_retry(local_cand, p_cur, i_shared);
-                candidate_ratios[c] = cr.i_total_used;
-                cand_scores[c] = compute_penalty(cr, denom, cur_expo, cur_a_cp, 2.0);
-                if (opts.guard_enable) cand_guards[c] = compute_guard_summary(cr);
+                if (shortest_first) {
+                    if (c == 0) {
+                        cand_scores[c] = cur_score; // Keep the accepted route if no move is feasible.
+                    } else if (const auto cr = refinement->evaluate_move(local_cand)) {
+                        route_lengths[c] = cr->cum_driving_arc_mm.back();
+                        cand_scores[c] = compute_penalty(*cr, denom, opts.expo_base, cur_a_cp, 2.0);
+                    }
+                } else {
+                    const auto cr = evaluate_candidate_with_retry(local_cand, p_cur, i_shared);
+                    candidate_ratios[c] = cr.i_total_used;
+                    cand_scores[c] = compute_penalty(cr, denom, cur_expo, cur_a_cp, 2.0);
+                    if (opts.guard_enable) cand_guards[c] = compute_guard_summary(cr);
+                }
                 local_cand[idx] = orig;
             }
         };
@@ -396,6 +419,11 @@ OptimizeResult optimize_route(
             [&](size_t a, size_t b) { return cand_scores[a] < cand_scores[b]; });
 
         const size_t unconstrained_best = best_cand_idx;
+        if (shortest_first) {
+            const auto shortest = std::min_element(valid_indices.begin(), valid_indices.end(),
+                [&](size_t a, size_t b) { return route_lengths[a] < route_lengths[b]; });
+            if (std::isfinite(route_lengths[*shortest])) best_cand_idx = *shortest;
+        }
         bool guard_rejected = false;
         if (opts.guard_enable) {
             auto guard_ratio = [&](const GuardSummary& gs) {
@@ -429,49 +457,51 @@ OptimizeResult optimize_route(
             }
         }
 
-        std::vector<Vec2> acc_disp(n, {0.0, 0.0});
-        double gain_total = 0.0;
-        for (size_t c_idx = 0; c_idx < num_cands; ++c_idx) {
-            if (best_cand_idx != unconstrained_best &&
-                !(cand_guards[c_idx].cp_dist_energy <= energy_cap &&
-                  cand_guards[c_idx].max_cp_dist <= max_cp_cap)) continue;
-            double gain = cand_scores[c_idx] - cur_score;
-            if (gain > 0.0 && std::isfinite(gain)) {
-                const size_t di = static_cast<size_t>(cand_table[c_idx].index);
-                const Vec2 perturbation = (normals[di] * step) * cand_table[c_idx].amplitude;
-                for (size_t j = 0; j < n; ++j) {
-                    const Vec2 displacement = j == di ? grad[j] + perturbation : grad[j];
-                    acc_disp[j].x += displacement.x * gain;
-                    acc_disp[j].y += displacement.y * gain;
+        if (!refinement) {
+            std::vector<Vec2> acc_disp(n, {0.0, 0.0});
+            double gain_total = 0.0;
+            for (size_t c_idx = 0; c_idx < num_cands; ++c_idx) {
+                if (opts.guard_enable && best_cand_idx != unconstrained_best &&
+                    !(cand_guards[c_idx].cp_dist_energy <= energy_cap &&
+                      cand_guards[c_idx].max_cp_dist <= max_cp_cap)) continue;
+                double gain = cand_scores[c_idx] - cur_score;
+                if (gain > 0.0 && std::isfinite(gain)) {
+                    const size_t di = static_cast<size_t>(cand_table[c_idx].index);
+                    const Vec2 perturbation = (normals[di] * step) * cand_table[c_idx].amplitude;
+                    for (size_t j = 0; j < n; ++j) {
+                        const Vec2 displacement = j == di ? grad[j] + perturbation : grad[j];
+                        acc_disp[j].x += displacement.x * gain;
+                        acc_disp[j].y += displacement.y * gain;
+                    }
+                    gain_total += gain;
                 }
-                gain_total += gain;
             }
-        }
 
-        if (gain_total <= 0.0) {
-            double keep = 1.0 - opts.study_rate;
-            for (auto& g : grad) {
-                g.x *= keep;
-                g.y *= keep;
-            }
-            stuck_flag = true;
-            step /= std::max(kDecayFloor, opts.step_shrink);
-            if (opts.early_stop && step <= kEpsConv) {
-                converged = true;
-                pts = previous_pts;
-                grad = previous_grad;
-                break;
-            }
-        } else if (guard_rejected) {
-            step /= std::max(kDecayFloor, opts.step_shrink);
-        } else {
-            double sr = opts.study_rate;
-            double one_m = 1.0 - sr;
-            for (size_t j = 0; j < n; ++j) {
-                double mean_dx = acc_disp[j].x / gain_total;
-                double mean_dy = acc_disp[j].y / gain_total;
-                grad[j].x = mean_dx * sr + grad[j].x * one_m;
-                grad[j].y = mean_dy * sr + grad[j].y * one_m;
+            if (gain_total <= 0.0) {
+                double keep = 1.0 - opts.study_rate;
+                for (auto& g : grad) {
+                    g.x *= keep;
+                    g.y *= keep;
+                }
+                stuck_flag = true;
+                step /= std::max(kDecayFloor, opts.step_shrink);
+                if (opts.early_stop && step <= kEpsConv) {
+                    converged = true;
+                    pts = previous_pts;
+                    grad = previous_grad;
+                    break;
+                }
+            } else if (guard_rejected) {
+                step /= std::max(kDecayFloor, opts.step_shrink);
+            } else {
+                double sr = opts.study_rate;
+                double one_m = 1.0 - sr;
+                for (size_t j = 0; j < n; ++j) {
+                    double mean_dx = acc_disp[j].x / gain_total;
+                    double mean_dy = acc_disp[j].y / gain_total;
+                    grad[j].x = mean_dx * sr + grad[j].x * one_m;
+                    grad[j].y = mean_dy * sr + grad[j].y * one_m;
+                }
             }
         }
 
@@ -480,16 +510,33 @@ OptimizeResult optimize_route(
             const auto chosen = cand_table[best_cand_idx];
             pts[chosen.index] = pts[chosen.index] + normals[chosen.index] * (candidate_step * chosen.amplitude);
         }
-        if (opts.guard_enable) accepted_guard = cand_guards[best_cand_idx];
         cur_score = cand_scores[best_cand_idx];
-        const bool improved = cur_score > best_score;
-        if (i_shared > p_cur.i_total) {
+        double candidate_best_score = cur_score;
+        if (refinement) {
+            // Smoothing, momentum and a weight pulse all propose geometry. Only
+            // an accepted route may seed the next round or reach a checkpoint.
+            if (guard_rejected || (shortest_first && !std::isfinite(route_lengths[best_cand_idx]))) pts.clear();
+            const double move_length = shortest_first ? route_lengths[best_cand_idx] : std::numeric_limits<double>::infinity();
+            pts = refinement->choose(previous_pts, std::move(pts), rnd, !opts.guard_enable, move_length);
+            stuck_flag = pts == previous_pts;
+            unchanged_rounds = stuck_flag ? unchanged_rounds + 1 : 0;
+            for (size_t j = 0; j < n; ++j) grad[j] = (pts[j] - previous_pts[j]) * opts.study_rate;
+            step = stuck_flag ? candidate_step / std::max(kDecayFloor, opts.step_shrink)
+                              : std::min(step0, candidate_step * std::max(1.0, opts.step_boost));
+            if (step < kEpsConv) step = step0;
+            i_shared = refinement->geometry().i_total_used;
+            p_cur.i_total = i_shared;
+            cur_score = compute_penalty(refinement->geometry(), denom, opts.expo_base, cur_a_cp, 2.0);
+            if (opts.guard_enable) accepted_guard = compute_guard_summary(refinement->geometry());
+            candidate_best_score = cur_score;
+        } else if (i_shared > p_cur.i_total) {
             p_cur.i_total = i_shared;
             const auto forward = evaluate_forward(pts, p_cur);
             cur_score = compute_penalty(forward, denom, cur_expo, cur_a_cp, 2.0);
         }
         const auto finite_point = [](const Vec2& point) { return point.is_finite(); };
-        if (!std::isfinite(cur_score) || !std::all_of(pts.begin(), pts.end(), finite_point) ||
+        if (!std::isfinite(cur_score) || !std::isfinite(candidate_best_score) ||
+            !std::all_of(pts.begin(), pts.end(), finite_point) ||
             !std::all_of(grad.begin(), grad.end(), finite_point)) {
             pts = previous_pts;
             grad = previous_grad;
@@ -497,30 +544,40 @@ OptimizeResult optimize_route(
             stop_reason = OptimizeStopReason::NoFiniteCandidate;
             break;
         }
+        if (opts.guard_enable && !refinement) accepted_guard = cand_guards[best_cand_idx];
+        const bool improved = candidate_best_score > best_score;
         if (improved) {
-            best_score = cand_scores[best_cand_idx];
+            best_score = candidate_best_score;
             best_pts = pts;
             best_grad = grad;
         }
 
-        history.push_back(cur_score);
+        const double reported_score = refinement ? candidate_best_score : cur_score;
+        history.push_back(reported_score);
         last_workers = num_threads;
-        if (on_checkpoint && (improved || (opts.log_interval > 0 && rnd % opts.log_interval == 0))) {
+        if (on_checkpoint && (improved || (opts.log_interval > 0 && rnd % opts.log_interval == 0) ||
+            (refinement && (rnd == opts.train_times || (requests && requests->after_round.load()))))) {
             on_checkpoint(rnd, pts, grad, i_shared);
         }
-        const int round_segments = p_cur.segments_num;
-        int next_segs = std::max(1, static_cast<int>(std::llround(
-            static_cast<double>(init_segs) * (std::log10(static_cast<double>(rnd)) + 1.0))));
-        p_cur.segments_num = next_segs;
-        p_cur.extrap_order = extrapolation_order(next_segs, p_cur.bezier_index, 0.5);
+        const int round_segments = refinement ? refinement->segments() : p_cur.segments_num;
+        if (!refinement) {
+            const int next_segs = std::max(1, static_cast<int>(std::llround(
+                static_cast<double>(init_segs) * (std::log10(static_cast<double>(rnd)) + 1.0))));
+            p_cur.segments_num = next_segs;
+            p_cur.extrap_order = extrapolation_order(next_segs, p_cur.bezier_index, 0.5);
+        }
         if (on_round) {
             double max_move = 0.0;
             for (size_t j = 0; j < n; ++j) max_move = std::max(max_move, (pts[j] - previous_pts[j]).norm());
-            on_round({rnd, opts.train_times, cur_score, best_score, step, i_shared,
-                      best_pts, grad, pts, round_segments, max_move, num_threads, measuring});
+            on_round({rnd, opts.train_times, reported_score, best_score, step, i_shared,
+                      best_pts, grad, pts, round_segments, max_move, num_threads, measuring, refinement.has_value()});
         }
         if (requests && requests->after_round.load()) {
             stop_reason = OptimizeStopReason::AfterRound;
+            break;
+        }
+        if (refinement && opts.early_stop && unchanged_rounds >= n - 2 && candidate_step <= kEpsConv * opts.step_shrink) {
+            converged = true;
             break;
         }
     }
@@ -538,7 +595,7 @@ OptimizeResult optimize_route(
         std::move(history),
         stop_reason,
         std::move(best_grad),
-        p_cur.segments_num,
+        refinement ? refinement->segments() : p_cur.segments_num,
         resume_step,
         opts.smooth_rate * (resume_step / step0),
         last_workers

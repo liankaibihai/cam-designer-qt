@@ -19,6 +19,7 @@ set(CAM_CORE_SOURCES
     core/geometry_checks.cpp
     core/forward_scoring.cpp
     core/ai_optimizer.cpp
+    core/route_refinement.cpp
     core/reverse_export.cpp
     core/route_editing.cpp
     core/cam_package.cpp

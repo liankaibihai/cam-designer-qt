@@ -52,6 +52,7 @@ struct OptimizeProgress {
     double max_control_move = 0.0;
     int worker_threads = 0;
     bool measuring_threads = false;
+    bool ordered_checkpoints = false;
 };
 
 std::vector<Vec2> compute_unit_normals(const std::vector<Vec2>& points);

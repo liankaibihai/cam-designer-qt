@@ -153,6 +153,7 @@ struct AiOptions {
     int log_interval = 20;
     bool guard_enable = false;
     bool early_stop = false;
+    bool prefer_short_route = false;
 };
 
 struct GuardSummary {

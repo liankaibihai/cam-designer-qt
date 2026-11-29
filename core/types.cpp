@@ -392,6 +392,7 @@ RouteParams build_route_params(const CamProject& proj) {
 
 AiOptions build_ai_options(const CamProject& proj) {
     AiOptions opts;
+    opts.prefer_short_route = true;
     opts.train_times = std::max(1, proj.train_times);
     opts.gradient_force = proj.gradient_force;
     opts.study_rate = proj.study_rate;
