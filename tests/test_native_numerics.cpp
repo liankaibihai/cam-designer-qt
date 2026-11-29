@@ -229,8 +229,14 @@ void profile_scores() {
     const auto retry_candidate = cam::evaluate_candidate_with_retry(controls, params, 0.1);
     check(retry_display.i_total_used > 0.1 && retry_display.i_total_used == retry_candidate.i_total_used &&
           retry_display.terms == retry_candidate.terms && retry_display.cp_dists == retry_candidate.cp_dists &&
+          retry_display.steer_rad == retry_candidate.steer_rad &&
+          retry_display.driving_wheel == retry_candidate.driving_wheel &&
+          retry_display.sensor_path == retry_candidate.sensor_path &&
           retry_display.theo_cam == retry_candidate.theo_cam && retry_display.actual_cam == retry_candidate.actual_cam,
           "candidate forward changed the score or geometry during ratio retry");
+    check(!retry_display.rear_center.empty() && !retry_display.driven_wheel.empty() &&
+          retry_candidate.rear_center.empty() && retry_candidate.driven_wheel.empty(),
+          "only full forward results need the rear center and driven-wheel tracks");
     auto sparse = params;
     sparse.active_weights = {7};
     check(cam::evaluate_forward(controls, sparse).active_weights == std::vector<int>({7,10,10}),
@@ -297,6 +303,18 @@ void profile_scores() {
         turn_energy += angle*angle;
     }
     near(result.terms[8], 2*cam::kPi*params.d/(std::sqrt(double(n))*longest), 1e-10, "default maximum chord");
+    auto arc_energy_params = params;
+    arc_energy_params.arclength_max_mode = false;
+    const auto arc_energy = cam::evaluate_forward(controls, arc_energy_params);
+    const double ideal = (params.d + params.d) * cam::kPi / static_cast<double>(n);
+    double relative_length_sq = 0.0;
+    for (size_t i = 1; i < n; ++i) {
+        const double relative_length = ideal / std::max(1e-10, (actual[i] - actual[i - 1]).norm());
+        relative_length_sq += relative_length * relative_length;
+    }
+    check(arc_energy.actual_cam == actual &&
+          arc_energy.terms[8] == std::sqrt(relative_length_sq / static_cast<double>(n)) * static_cast<double>(n),
+          "alternate arc-length score changed");
     near(result.terms[10], std::sqrt(turn_energy*(n-1)), 1e-8, "tangent score at closure");
     near(result.terms[11], std::sqrt(pressure_energy*n), 1e-8, "pressure score at closure");
     near(result.max_pressure_angle_deg, peak_pressure * 180.0 / cam::kPi, 1e-8, "peak pressure angle in degrees");

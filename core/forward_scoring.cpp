@@ -27,6 +27,11 @@ std::vector<double> central_diff(const std::vector<double>& values) {
 
 namespace {
 
+double sample_energy(double sum_sq, size_t samples) {
+    const double count = static_cast<double>(samples);
+    return std::sqrt(sum_sq / count) * count;
+}
+
 RouteSteerMetrics route_and_steer_metrics(
     const std::vector<Vec2>& front_route,
     const std::vector<double>& steer_rad,
@@ -89,7 +94,7 @@ RouteSteerMetrics route_and_steer_metrics(
 ForwardResult evaluate_forward_impl(
     const std::vector<Vec2>& control_points,
     const RouteParams& params,
-    bool include_route_curvature) {
+    bool include_display_data) {
     ForwardResult res;
     res.i_total_used = params.i_total;
     if (control_points.size() < 2) return res;
@@ -107,7 +112,7 @@ ForwardResult evaluate_forward_impl(
     res.front_route = generate_route_curve(control_points, params.segments_num, params.bezier_index, params.vc_vec);
     if (res.front_route.size() < 2) return res;
 
-    auto kin = compute_vehicle_kinematics(res.front_route, params);
+    auto kin = compute_vehicle_kinematics(res.front_route, params, include_display_data);
     if (kin.steer_rad.empty())
         return invalid_geometry("路线含零长度或无效方向，无法计算凸轮");
     res.rear_center = std::move(kin.rear_center);
@@ -176,7 +181,7 @@ ForwardResult evaluate_forward_impl(
         res.crossing_flags = std::move(fl);
     }
 
-    auto rs = route_and_steer_metrics(res.front_route, res.steer_rad, include_route_curvature);
+    auto rs = route_and_steer_metrics(res.front_route, res.steer_rad, include_display_data);
     res.curvature_max = rs.curvature_max;
     res.curvature_rms = rs.curvature_rms;
     res.steer_rms_deg = rs.steer_rms_deg;
@@ -191,30 +196,33 @@ ForwardResult evaluate_forward_impl(
         t0 += length * length;
     }
 
-    size_t n_push = res.push_closed_mm.size();
-    std::vector<double> dp1, dp2;
-    if (n_push >= 2) {
-        dp1.resize(n_push - 1);
-        for (size_t i = 0; i + 1 < n_push; ++i) dp1[i] = res.push_closed_mm[i + 1] - res.push_closed_mm[i];
+    // The validated closed profile has at least three paired arc/push samples.
+    const auto& push = res.push_closed_mm;
+    double previous_delta = push[1] - push[0];
+    double push_d1_sq = previous_delta * previous_delta;
+    double push_d2_sq = 0.0;
+    for (size_t i = 2; i < push.size(); ++i) {
+        const double delta = push[i] - push[i - 1];
+        const double d2 = delta - previous_delta;
+        push_d1_sq += delta * delta;
+        push_d2_sq += d2 * d2;
+        previous_delta = delta;
     }
-    if (dp1.size() >= 2) {
-        dp2.resize(dp1.size() - 1);
-        for (size_t i = 0; i + 1 < dp1.size(); ++i) dp2[i] = dp1[i + 1] - dp1[i];
-    }
-    double t5 = norm_energy(dp1);
-    double t6 = norm_energy(dp2);
+    const double t5 = sample_energy(push_d1_sq, push.size() - 1);
+    const double t6 = sample_energy(push_d2_sq, push.size() - 2);
 
     double qnan = std::numeric_limits<double>::quiet_NaN();
     double t7 = qnan;
     size_t n_cam = res.theo_cam.size();
     if (n_cam >= 4) {
-        std::vector<double> kappas(n_cam - 1);
+        double sum_sq = 0.0;
         for (size_t i = 0; i < n_cam - 1; ++i) {
             const auto& next = i + 2 < n_cam ? res.theo_cam[i + 2] : res.theo_cam[1];
             double rc = circumradius(res.theo_cam[i], res.theo_cam[i + 1], next);
-            kappas[i] = (rc > 0.0) ? (1.0 / rc) : 0.0;
+            const double kappa = rc > 0.0 ? 1.0 / rc : 0.0;
+            sum_sq += kappa * kappa;
         }
-        t7 = norm_energy(kappas);
+        t7 = sample_energy(sum_sq, n_cam - 1);
     }
 
     double t8 = 0.0;
@@ -222,39 +230,48 @@ ForwardResult evaluate_forward_impl(
     if (n_act >= 2) {
         const double count = static_cast<double>(n_act);
         const double ideal_seg = (params.d + params.d) * kPi / count;
-        double longest = 1e-10;
-        double sum_sq = 0.0;
-        for (size_t i = 1; i < n_act; ++i) {
-            const double length = std::max(1e-10, (res.actual_cam[i] - res.actual_cam[i - 1]).norm());
-            longest = std::max(longest, length);
-            const double ratio = ideal_seg / length;
-            sum_sq += ratio * ratio;
+        if (params.arclength_max_mode) {
+            double longest = 1e-10;
+            for (size_t i = 1; i < n_act; ++i)
+                longest = std::max(longest, (res.actual_cam[i] - res.actual_cam[i - 1]).norm());
+            t8 = std::abs(ideal_seg / longest) * std::sqrt(count);
+        } else {
+            double sum_sq = 0.0;
+            for (size_t i = 1; i < n_act; ++i) {
+                const double length = std::max(1e-10, (res.actual_cam[i] - res.actual_cam[i - 1]).norm());
+                const double ratio = ideal_seg / length;
+                sum_sq += ratio * ratio;
+            }
+            t8 = sample_energy(sum_sq, n_act);
         }
-        t8 = params.arclength_max_mode ? std::abs(ideal_seg / longest) * std::sqrt(count)
-                                       : std::sqrt(sum_sq / count) * count;
     }
     res.arclength_term = t8;
     const double t9 = static_cast<double>(res.crossing_count);
 
     double t10 = qnan;
     if (n_act >= 2) {
-        std::vector<Vec2> tangents(n_act);
-        for (size_t i = 0; i < n_act; ++i) {
-            const Vec2 delta = res.actual_cam[(i + 1) % n_act] - res.actual_cam[(i + n_act - 1) % n_act];
+        const auto tangent = [&](size_t i) {
+            const size_t prev = i == 0 ? n_act - 1 : i - 1;
+            const size_t next = i + 1 == n_act ? 0 : i + 1;
+            const Vec2 delta = res.actual_cam[next] - res.actual_cam[prev];
             const double length = delta.norm();
-            tangents[i] = {delta.x / length, delta.y / length};
+            return Vec2{delta.x / length, delta.y / length};
+        };
+        auto previous = tangent(0);
+        double turn_sq = 0.0;
+        for (size_t i = 1; i < n_act; ++i) {
+            const auto current = tangent(i);
+            const double cosine = previous.dot(current);
+            const double turn = std::acos(std::max(-1.0, std::min(1.0, cosine)));
+            turn_sq += turn * turn;
+            previous = current;
         }
-        std::vector<double> turns(n_act - 1);
-        for (size_t i = 0; i + 1 < n_act; ++i) {
-            const double cosine = tangents[i].dot(tangents[i + 1]);
-            turns[i] = std::acos(std::max(-1.0, std::min(1.0, cosine)));
-        }
-        t10 = norm_energy(turns);
+        t10 = sample_energy(turn_sq, n_act - 1);
     }
 
     double t11 = qnan;
     if (n_act > 0 && res.theo_cam.size() == n_act) {
-        std::vector<double> angles(n_act);
+        double pressure_sq = 0.0;
         double peak_rad = -1.0;
         const double inverse_roller_radius = 1.0 / params.r;
         for (size_t i = 0; i < n_act; ++i) {
@@ -263,11 +280,12 @@ ForwardResult evaluate_forward_impl(
             const double radius = actual.norm();
             const double cosine = (actual.x / radius) * contact.x * inverse_roller_radius +
                                   (actual.y / radius) * contact.y * inverse_roller_radius;
-            angles[i] = std::acos(std::max(-1.0, std::min(1.0, cosine)));
-            if (std::isfinite(cosine)) peak_rad = std::max(peak_rad, angles[i]);
+            const double angle = std::acos(std::max(-1.0, std::min(1.0, cosine)));
+            pressure_sq += angle * angle;
+            if (std::isfinite(cosine)) peak_rad = std::max(peak_rad, angle);
         }
         if (peak_rad >= 0.0) res.max_pressure_angle_deg = peak_rad * 180.0 / kPi;
-        t11 = norm_energy(angles);
+        t11 = sample_energy(pressure_sq, n_act);
     }
 
     res.terms = {
@@ -278,19 +296,19 @@ ForwardResult evaluate_forward_impl(
 }
 
 ForwardResult retry_if_ratio_exceeded(
-    const std::vector<Vec2>& control_points, RouteParams p, double tolerance, bool include_route_curvature) {
-    ForwardResult res = evaluate_forward_impl(control_points, p, include_route_curvature);
+    const std::vector<Vec2>& control_points, RouteParams p, double tolerance, bool include_display_data) {
+    ForwardResult res = evaluate_forward_impl(control_points, p, include_display_data);
     if (std::isfinite(res.i_needed) && res.i_needed > p.i_total + tolerance) {
         p.i_total = std::floor(res.i_needed * 1.03) + 1.0;
-        res = evaluate_forward_impl(control_points, p, include_route_curvature);
+        res = evaluate_forward_impl(control_points, p, include_display_data);
     }
     return res;
 }
 
 ForwardResult retry_with_shared_ratio(const std::vector<Vec2>& control_points, RouteParams p,
-                                     double shared_ratio, bool include_route_curvature) {
+                                     double shared_ratio, bool include_display_data) {
     if (shared_ratio > 0.0) p.i_total = shared_ratio;
-    return retry_if_ratio_exceeded(control_points, std::move(p), 1e-9, include_route_curvature);
+    return retry_if_ratio_exceeded(control_points, std::move(p), 1e-9, include_display_data);
 }
 } // namespace
 

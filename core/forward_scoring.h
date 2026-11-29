@@ -34,8 +34,8 @@ ForwardResult evaluate_forward_with_retry(
     const RouteParams& params,
     double i_total_override = 0.0);
 
-// Retains full geometry and scoring terms. Front-route curvature statistics
-// are only needed by the general forward result, separate from cam curvature.
+// Evaluates all scoring terms and the geometry they depend on. The rear and
+// driven-wheel tracks and front-route curvature statistics are display data.
 ForwardResult evaluate_candidate_with_retry(
     const std::vector<Vec2>& control_points,
     const RouteParams& params,

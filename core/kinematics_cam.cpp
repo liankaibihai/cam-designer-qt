@@ -27,7 +27,7 @@ void compute_body_points(
     const RouteParams& params,
     Vec2& rear,
     Vec2& driving,
-    Vec2& driven,
+    Vec2* driven,
     Vec2& sensor) {
     double ax = axis.x, ay = axis.y;
     double rx = ay, ry = -ax;
@@ -36,10 +36,12 @@ void compute_body_points(
         front_pt.x + params.driving_offset.x * rx + params.driving_offset.y * ax,
         front_pt.y + params.driving_offset.x * ry + params.driving_offset.y * ay
     };
-    driven = {
-        front_pt.x + params.driven_offset.x * rx + params.driven_offset.y * ax,
-        front_pt.y + params.driven_offset.x * ry + params.driven_offset.y * ay
-    };
+    if (driven) {
+        *driven = {
+            front_pt.x + params.driven_offset.x * rx + params.driven_offset.y * ax,
+            front_pt.y + params.driven_offset.x * ry + params.driven_offset.y * ay
+        };
+    }
     sensor = {
         front_pt.x + params.sensor_offset.x * rx + params.sensor_offset.y * ax,
         front_pt.y + params.sensor_offset.x * ry + params.sensor_offset.y * ay
@@ -50,73 +52,71 @@ void compute_body_points(
 
 KinematicsOutput compute_vehicle_kinematics(
     const std::vector<Vec2>& front_route,
-    const RouteParams& params) {
+    const RouteParams& params,
+    bool include_rear_and_driven_tracks) {
     KinematicsOutput out;
     int n = static_cast<int>(front_route.size());
     if (n == 0) return out;
 
-    out.rear_center.resize(n);
     out.driving_wheel.resize(n);
-    out.driven_wheel.resize(n);
     out.sensor_path.resize(n);
     out.steer_rad.assign(n, 0.0);
+    if (include_rear_and_driven_tracks) {
+        out.rear_center.resize(n);
+        out.driven_wheel.resize(n);
+    }
 
     double vc_len = params.vc_vec.norm();
     if (!(vc_len > 0.0) || !std::isfinite(vc_len)) return {};
     const Vec2 a0{params.vc_vec.x / vc_len, params.vc_vec.y / vc_len};
-    compute_body_points(front_route[0], a0, params,
-        out.rear_center[0], out.driving_wheel[0], out.driven_wheel[0], out.sensor_path[0]);
 
-    std::vector<Vec2> T(n);
-    T[0] = a0;
-    for (int i = 1; i < n - 1; ++i) {
-        Vec2 d = front_route[i + 1] - front_route[i - 1];
-        double l = d.norm();
-        if (!(l > 0.0) || !std::isfinite(l)) return {};
-        T[i] = {d.x / l, d.y / l};
-    }
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const auto tangent_at = [&](int i) {
+        if (i == 0) return a0;
+        const auto delta = front_route[i + 1] - front_route[i - 1];
+        const double length = delta.norm();
+        if (!(length > 0.0) || !std::isfinite(length)) return Vec2{qnan, qnan};
+        return Vec2{delta.x / length, delta.y / length};
+    };
 
     int order = std::max(0, params.extrap_order);
     auto binom = (order >= 1) ? pascal_row(order) : std::vector<double>{1.0};
-    double qnan = std::numeric_limits<double>::quiet_NaN();
-    if (order >= 1) {
+    Vec2 end_tangent;
+    if (n >= 2) {
+        if (order == 0) return {};
+        // Extrapolation reads only the last 'order' tangents. Calculate that
+        // small suffix directly, then walk the route without a tangent array.
         double sx = 0.0, sy = 0.0, sign = 1.0;
         for (int k = 1; k <= order && k < n; ++k) {
-            const Vec2& src = T[n - 1 - k];
+            const Vec2 src = tangent_at(n - 1 - k);
+            if (!src.is_finite()) return {};
             sx += sign * binom[k] * src.x;
             sy += sign * binom[k] * src.y;
             sign = -sign;
         }
         double tl = std::hypot(sx, sy);
-        T[n - 1] = (tl != 0.0) ? Vec2{sx / tl, sy / tl} : Vec2{qnan, qnan};
-    } else {
-        T[n - 1] = {qnan, qnan};
+        if (tl == 0.0) return {};
+        end_tangent = {sx / tl, sy / tl};
+        if (!end_tangent.is_finite()) return {};
     }
 
-    if (n >= 2) {
-        Vec2 d1 = front_route[1] - front_route[0];
-        double l1 = d1.norm();
-        if (!(l1 > 0.0) || !std::isfinite(l1) || !T.back().is_finite()) return {};
-        const Vec2 a1{d1.x / l1, d1.y / l1};
-        compute_body_points(front_route[1], a1, params,
-            out.rear_center[1], out.driving_wheel[1], out.driven_wheel[1], out.sensor_path[1]);
-        double cos1 = std::max(-1.0, std::min(1.0, a1.x * T[1].x + a1.y * T[1].y));
-        double ang1 = std::acos(cos1);
-        if ((T[1].y * a1.x - T[1].x * a1.y) < 0.0) ang1 = -ang1;
-        out.steer_rad[1] = ang1;
-
-        for (int i = 2; i < n; ++i) {
-            Vec2 di = front_route[i] - out.rear_center[i - 1];
-            double li = di.norm();
-            if (!(li > 0.0) || !std::isfinite(li)) return {};
-            const Vec2 ai{di.x / li, di.y / li};
-            compute_body_points(front_route[i], ai, params,
-                out.rear_center[i], out.driving_wheel[i], out.driven_wheel[i], out.sensor_path[i]);
-            double cosi = std::max(-1.0, std::min(1.0, ai.x * T[i].x + ai.y * T[i].y));
-            double angi = std::acos(cosi);
-            if ((T[i].y * ai.x - T[i].x * ai.y) < 0.0) angi = -angi;
-            out.steer_rad[i] = angi;
+    Vec2 rear;
+    for (int i = 0; i < n; ++i) {
+        Vec2 axis = a0;
+        if (i > 0) {
+            const Vec2 delta = front_route[i] - (i == 1 ? front_route[0] : rear);
+            const double length = delta.norm();
+            if (!(length > 0.0) || !std::isfinite(length)) return {};
+            axis = {delta.x / length, delta.y / length};
+            const Vec2 tangent = i + 1 < n ? tangent_at(i) : end_tangent;
+            if (!tangent.is_finite()) return {};
+            const double cosine = std::max(-1.0, std::min(1.0, axis.x * tangent.x + axis.y * tangent.y));
+            const double angle = std::acos(cosine);
+            out.steer_rad[i] = tangent.y * axis.x - tangent.x * axis.y < 0.0 ? -angle : angle;
         }
+        compute_body_points(front_route[i], axis, params, rear, out.driving_wheel[i],
+            include_rear_and_driven_tracks ? &out.driven_wheel[i] : nullptr, out.sensor_path[i]);
+        if (include_rear_and_driven_tracks) out.rear_center[i] = rear;
     }
 
     if (order >= 1 && n > 1) {
