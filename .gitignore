@@ -1,0 +1,19 @@
+# CMake, compilers and local editor state
+/build*/
+/cmake-build-*/
+/CMakeUserPresets.json
+/.cache/
+/.idea/
+/.vscode/
+*.exe
+*.dll
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+
+# Local project and export data
+/数据包/
+/导出数据/
+data_temp/
