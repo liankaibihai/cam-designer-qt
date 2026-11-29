@@ -30,11 +30,10 @@ std::vector<Vec2> move_controls(const std::vector<Vec2>& controls, const std::ve
 struct Measurement {
     std::vector<Vec2> miss; // Ordered vectors from target centres to sensor hits, in mm.
     double length;   // driving-wheel travel, mm
-    double turn;     // accumulated change of heading, radians
-    std::vector<double> pressure; // one maximum pressure angle per sampling grid, degrees
+    std::vector<double> metrics; // Dimensionless, scaled to each grid's current bounds.
 };
 
-bool append_grid(Measurement& m, const ForwardResult& f, const std::vector<Vec2>& targets) {
+bool append_grid(Measurement& m, const ForwardResult& f, const std::vector<Vec2>& targets, const RouteLimits& limits) {
     if (!f.geometry_error.empty() || f.cp_proj_points.size() != targets.size() ||
         !std::isfinite(f.max_pressure_angle_deg)) return false;
     for (size_t k = 0; k < targets.size(); ++k) {
@@ -42,7 +41,13 @@ bool append_grid(Measurement& m, const ForwardResult& f, const std::vector<Vec2>
         if (!miss.is_finite()) return false;
         m.miss.push_back(miss);
     }
-    m.pressure.push_back(f.max_pressure_angle_deg);
+    if (f.steer_rad.empty() || f.cum_driving_arc_mm.empty()) return false;
+    const auto values = route_measures(f);
+    for (size_t k = 0; k < values.size(); ++k) {
+        if (!std::isfinite(values[k])) return false;
+        // Intersection counts are discrete. They are checked on the actual cam.
+        if (k != 9) m.metrics.push_back(values[k] / std::max(1e-12, limits.measures[k]));
+    }
     return true;
 }
 
@@ -61,13 +66,13 @@ double largest_displacement(const std::vector<double>& step) {
 }
 
 struct LocalModel {
-    LocalModel(size_t checkpoints, size_t grids, size_t dimensions)
+    LocalModel(size_t checkpoints, size_t metrics, size_t dimensions)
         : hits(checkpoints, std::vector<Vec2>(dimensions)),
-          length(dimensions), turn(dimensions), pressure(grids, std::vector<double>(dimensions)) {}
+          length(dimensions), slopes(metrics, std::vector<double>(dimensions)) {}
 
     std::vector<std::vector<Vec2>> hits;
-    std::vector<double> length, turn;
-    std::vector<std::vector<double>> pressure;
+    std::vector<double> length;
+    std::vector<std::vector<double>> slopes;
 
     struct FixedCoordinate {
         size_t visit;
@@ -107,6 +112,44 @@ struct LocalModel {
         }
     }
 
+    // A direction that improves all responsive quantities can leave a corner
+    // where projecting the target gradient lands exactly on several limits.
+    std::vector<double> common_gradient(const Measurement& at, const std::vector<double>& limits) const {
+        std::vector<std::vector<double>> normals;
+        auto add = [&](std::vector<double> normal) {
+            preserve_pins(normal);
+            const double magnitude = std::sqrt(dot(normal, normal));
+            if (!(magnitude > 1e-10)) return;
+            for (double& x : normal) x /= magnitude;
+            normals.push_back(std::move(normal));
+        };
+        for (size_t k = 0; k < hits.size(); ++k) {
+            if (limits[k] <= 1e-7 || at.miss[k].norm() <= 1e-7) continue;
+            std::vector<double> row(length.size());
+            for (size_t j = 0; j < row.size(); ++j) row[j] = at.miss[k].dot(hits[k][j]);
+            add(std::move(row));
+        }
+        for (const auto& slope : slopes) add(slope);
+        if (normals.empty()) return {};
+        // Find a point in the convex hull whose dot product with every normal
+        // is positive. Its negative is a common descent direction.
+        auto centre = normals.front();
+        for (int pass = 0; pass < 3000; ++pass) {
+            const auto* nearest = &normals.front();
+            double smallest = dot(centre, *nearest);
+            for (const auto& row : normals) {
+                const double alignment = dot(centre, row);
+                if (alignment < smallest) { smallest = alignment; nearest = &row; }
+            }
+            const double squared = dot(centre, centre);
+            if (smallest >= 0.25 * squared && squared > 1e-20) return centre;
+            if (squared <= 1e-20) break;
+            const double fraction = (squared - smallest) / (squared + 1.0 - 2.0 * smallest);
+            for (size_t j = 0; j < centre.size(); ++j) centre[j] += fraction * ((*nearest)[j] - centre[j]);
+        }
+        return {};
+    }
+
     void remove_excess(std::vector<double>& step, const std::vector<double>& normal, double excess) const {
         if (excess <= 0.0) return;
         auto direction = normal;
@@ -118,14 +161,14 @@ struct LocalModel {
     }
 
     void project(std::vector<double>& step, const Measurement& at, const std::vector<double>& limits,
-                 double turn_limit, const std::vector<double>& pressure_limits) const {
+                 const std::vector<double>& goals) const {
         for (const auto& pin : pins) {
             const auto miss = at.miss[pin.visit];
             const double error = (pin.x_axis ? miss.x : miss.y) + dot(pin.row, step);
             for (size_t j = 0; j < step.size(); ++j) step[j] -= (error / pin.slope) * pin.unit[j];
         }
         std::vector<double> normal(step.size());
-        for (int pass = 0; pass < 24; ++pass) {
+        for (int pass = 0; pass < 180; ++pass) {
             for (size_t k = 0; k < hits.size(); ++k) {
                 if (limits[k] <= 1e-7) continue;
                 Vec2 miss = at.miss[k];
@@ -136,47 +179,48 @@ struct LocalModel {
                 for (size_t j = 0; j < step.size(); ++j) normal[j] = miss.dot(hits[k][j]) / distance;
                 remove_excess(step, normal, excess);
             }
-            remove_excess(step, turn, at.turn + dot(turn, step) - turn_limit);
-            for (size_t g = 0; g < pressure.size(); ++g)
-                remove_excess(step, pressure[g], at.pressure[g] + dot(pressure[g], step) - pressure_limits[g]);
+            for (size_t k = 0; k < slopes.size(); ++k)
+                remove_excess(step, slopes[k], at.metrics[k] + dot(slopes[k], step) - goals[k]);
         }
     }
 };
 
 } // namespace
 
-std::vector<Vec2> RouteRefinement::coupled_descent(const std::vector<Vec2>& current, double max_length,
+std::vector<Vec2> RouteRefinement::coupled_descent(const std::vector<Vec2>& current, VisitRank best_alternative,
                                                   size_t knots, const std::atomic<bool>* cancel) {
     const double spacing = accepted_.cum_driving_arc_mm.back() / static_cast<double>(current.size() - 1);
     if (!(spacing > 0.0) || !std::isfinite(spacing)) return {};
     const size_t dimensions = 2 * knots;
-    std::vector<double> targets = limits_;
-    // Reserve a little room for linearization error on the search grid.
-    // The verification grid has its own measured limits.
-    for (double& d : targets) d *= 0.98;
-    std::vector<double> pressure_goals{pressure_limit_};
-    if (verification_) {
-        targets.insert(targets.end(), verification_->limits.begin(), verification_->limits.end());
-        pressure_goals.push_back(verification_->pressure_limit);
-    }
-    LocalModel model(targets.size(), pressure_goals.size(), dimensions);
+    auto targets = limits_->visits;
+    if (verification_)
+        targets.insert(targets.end(), verification_->limits.visits.begin(), verification_->limits.visits.end());
     auto sample = [&](const std::vector<Vec2>& points) -> std::optional<Measurement> {
-        const auto f = evaluate_candidate_with_retry(points, params_, accepted_.i_total_used);
+        const auto f = evaluate_forward_with_retry(points, params_, accepted_.i_total_used);
         if (f.cum_driving_arc_mm.empty()) return {};
-        Measurement measured{{}, f.cum_driving_arc_mm.back(), route_total_turn(f.front_route), {}};
-        if (!std::isfinite(measured.length) || !std::isfinite(measured.turn) ||
-            !append_grid(measured, f, params_.active_checkpoints)) return {};
+        Measurement measured{{}, f.cum_driving_arc_mm.back(), {}};
+        if (!std::isfinite(measured.length) || !append_grid(measured, f, params_.active_checkpoints, *limits_)) return {};
         if (verification_) {
-            const auto fine = evaluate_candidate_with_retry(points, verification_->params, f.i_total_used);
-            if (!append_grid(measured, fine, params_.active_checkpoints)) return {};
+            const auto fine = evaluate_forward_with_retry(points, verification_->params, accepted_.i_total_used);
+            if (!append_grid(measured, fine, params_.active_checkpoints, verification_->limits)) return {};
         }
+        const auto traced = dense_route_tracking(points, params_, f, false);
+        if (!traced) return {};
+        measured.miss.insert(measured.miss.end(), traced->offsets.begin(), traced->offsets.end());
+        measured.metrics.push_back(traced->closure_mm.first);
+        measured.metrics.push_back(traced->closure_mm.second);
         return measured;
     };
     const auto start = sample(current);
     if (!start) return {};
+    const size_t forward_visits = targets.size();
+    for (size_t i = forward_visits; i < start->miss.size(); ++i)
+        targets.push_back(tracking_limits_.visits[i - forward_visits]);
+    auto goals = start->metrics;
+    LocalModel model(targets.size(), goals.size(), dimensions);
     // Central differences over a small fraction of the control spacing are
     // less sensitive to a change of roller contact than a one-sided probe.
-    const double h = std::max(1e-6, spacing / 512.0);
+    const double h = std::max(1e-6, spacing / 4096.0);
     std::vector<double> probe(dimensions);
     for (size_t j = 0; j < dimensions; ++j) {
         if (cancel && cancel->load(std::memory_order_relaxed)) return {};
@@ -189,45 +233,58 @@ std::vector<Vec2> RouteRefinement::coupled_descent(const std::vector<Vec2>& curr
         for (size_t k = 0; k < targets.size(); ++k)
             model.hits[k][j] = (plus->miss[k] - minus->miss[k]) * (0.5 / h);
         model.length[j] = (plus->length - minus->length) / (2.0 * h);
-        model.turn[j] = (plus->turn - minus->turn) / (2.0 * h);
-        for (size_t g = 0; g < pressure_goals.size(); ++g)
-            model.pressure[g][j] = (plus->pressure[g] - minus->pressure[g]) / (2.0 * h);
+        for (size_t k = 0; k < goals.size(); ++k)
+            model.slopes[k][j] = (plus->metrics[k] - minus->metrics[k]) / (2.0 * h);
+    }
+    // Descend the sensor misses first. Each sampling grid gets equal weight
+    // even when the cheaper reverse model has a larger discretization error.
+    std::vector<double> aim(dimensions);
+    const size_t visits = params_.active_checkpoints.size();
+    for (size_t first = 0; first < targets.size(); first += visits) {
+        double peak = 0.0;
+        for (size_t k = first; k < first + visits; ++k) peak = std::max(peak, start->miss[k].norm());
+        if (peak <= 1e-7) continue;
+        for (size_t k = first; k < first + visits; ++k) {
+            const double weight = start->miss[k].norm2() / (peak * peak * peak);
+            for (size_t j = 0; j < dimensions; ++j)
+                aim[j] += weight * start->miss[k].dot(model.hits[k][j]);
+        }
     }
     model.pin_exact_visits(targets);
-    constexpr double angle_margin_deg = 0.02;
-    const double turn_goal = std::max(0.0, turning_ - angle_margin_deg * kPi / 180.0);
-    for (double& p : pressure_goals) p = std::max(0.0, p - angle_margin_deg);
+    auto common = model.common_gradient(*start, targets);
     auto try_direction = [&](std::vector<double> step, double radius) -> std::vector<Vec2> {
         const double largest = largest_displacement(step);
         if (!(largest > 1e-10) || !std::isfinite(largest)) return {};
         for (double& x : step) x *= -radius / largest;
-        model.project(step, *start, targets, turn_goal, pressure_goals);
+        model.project(step, *start, targets, goals);
         for (int attempt = 0; attempt < 6 && largest_displacement(step) <= spacing; ++attempt) {
             if (cancel && cancel->load(std::memory_order_relaxed)) break;
             auto proposal = move_controls(current, step);
-            if (accept(proposal, false, max_length)) return proposal;
+            if (accept(proposal, best_alternative)) return proposal;
             const auto actual = sample(proposal);
-            if (!actual || actual->length >= start->length) break;
+            if (!actual) break;
             std::vector<double> correction(dimensions);
-            model.project(correction, *actual, targets, turn_goal, pressure_goals);
+            model.project(correction, *actual, targets, goals);
             if (dot(correction, correction) < 1e-16) break;
             for (size_t j = 0; j < dimensions; ++j) step[j] += correction[j];
         }
         return {};
     };
-    // A pressure peak on one bend need not prevent an improvement elsewhere.
-    // Try shortening the full route and its two halves before reducing scale.
+    // A tight constraint on one bend need not prevent correcting another.
     for (int level = 1; level <= 10; ++level) {
         if (cancel && cancel->load(std::memory_order_relaxed)) return {};
         const double radius = std::ldexp(spacing, -level);
-        for (size_t blocks : {1u, 2u}) {
-            for (size_t b = 0; b < blocks; ++b) {
-                std::vector<double> direction(dimensions);
-                const size_t first = 2 * (knots * b / blocks);
-                const size_t last = 2 * (knots * (b + 1) / blocks);
-                std::copy(model.length.begin() + first, model.length.begin() + last, direction.begin() + first);
-                auto proposal = try_direction(std::move(direction), radius);
-                if (!proposal.empty()) return proposal;
+        for (const auto* objective : {&common, &aim, &model.length}) {
+            if (objective->empty()) continue;
+            for (size_t blocks : {1u, 2u}) {
+                for (size_t b = 0; b < blocks; ++b) {
+                    std::vector<double> direction(dimensions);
+                    const size_t first = 2 * (knots * b / blocks);
+                    const size_t last = 2 * (knots * (b + 1) / blocks);
+                    std::copy(objective->begin() + first, objective->begin() + last, direction.begin() + first);
+                    auto proposal = try_direction(std::move(direction), radius);
+                    if (!proposal.empty()) return proposal;
+                }
             }
         }
     }

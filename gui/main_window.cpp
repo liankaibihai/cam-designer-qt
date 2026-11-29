@@ -58,9 +58,10 @@ namespace cam::gui {
 
 namespace {
 
-QString routeChangeNote(int round) {
+QString routeChangeNote(int round, double worst_visit_mm) {
     if (round < 0) return {};
-    return round == 0 ? QStringLiteral(" | 沿用起始路线") : QStringLiteral(" | 路线最近更新于第 %1 轮").arg(round);
+    const auto note = round == 0 ? QStringLiteral(" | 沿用起始路线") : QStringLiteral(" | 路线最近更新于第 %1 轮").arg(round);
+    return note + QStringLiteral(" | 正反推最大打卡偏差 %1 mm").arg(worst_visit_mm, 0, 'f', 3);
 }
 
 bool savePrimaryCam(const CamProject& project, const std::string& path, std::string& error) {
@@ -157,20 +158,6 @@ public:
     }
 };
 
-std::pair<double, double> compute_reverse_errors(
-    const ForwardResult& fwd,
-    const ReverseResult& rev) {
-    const size_t n = std::min(fwd.front_route.size(), rev.front_route.size());
-    double front_max = 0.0;
-    double sensor_max = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        front_max = std::max(front_max, (fwd.front_route[i] - rev.front_route[i]).norm());
-        if (i < fwd.sensor_path.size() && i < rev.sensor_path.size()) {
-            sensor_max = std::max(sensor_max, (fwd.sensor_path[i] - rev.sensor_path[i]).norm());
-        }
-    }
-    return {front_max, sensor_max};
-}
 
 } // namespace
 
@@ -576,10 +563,10 @@ void MainWindow::setupUi() {
         auto* settings = new QWidget(body);
         auto* row = new QHBoxLayout(settings);
         row->setContentsMargins(0, 0, 0, 0);
-        short_route_ = new QCheckBox(QStringLiteral("短路线"), settings);
+        short_route_ = new QCheckBox(QStringLiteral("打卡优先"), settings);
         short_route_->setObjectName(QStringLiteral("preferShortRoute"));
         short_route_->setChecked(true);
-        short_route_->setToolTip(QStringLiteral("按顺序核对每个打卡点的传感器偏差，缩短主动轮路线。取消勾选可使用原版综合评分搜索。"));
+        short_route_->setToolTip(QStringLiteral("按顺序核对正算和凸轮反推的传感器路线，优先减小打卡偏差。精度相当时选较短路线。取消勾选可使用原版综合评分搜索。"));
         all_input_widgets_.push_back(short_route_);
         row->addWidget(short_route_);
         row->addWidget(training_threads_);
@@ -1638,6 +1625,10 @@ void MainWindow::onStartAi() {
         appendLog("无法启动 AI 设计：" + initial.geometry_error, "warning");
         return;
     }
+    if (short_route_->isChecked() && initial.i_total_used != training.i_total) {
+        appendLog("打卡优先需要按工程总传动比验证路线，当前设置无法完成这条路线。", "warning");
+        return;
+    }
     if (ai_thread_.joinable()) ai_thread_.join();
 
     resetAnimation();
@@ -1767,13 +1758,16 @@ void MainWindow::onStartAi() {
                 result = QStringLiteral("AI 已在局部最优处停止");
             if (res.stop_reason == OptimizeStopReason::AfterRound || res.cancelled)
                 result = QStringLiteral("训练已停止");
-            if (res.stop_reason == OptimizeStopReason::NoFiniteCandidate)
-                result = QStringLiteral("AI 已停止，候选路线评分均无效");
+            if (res.stop_reason == OptimizeStopReason::NoFiniteCandidate) {
+                result = short_route_->isChecked() && res.score_history.size() == 1
+                    ? QStringLiteral("起始路线无法按当前工程参数完成正反推打卡校验")
+                    : QStringLiteral("AI 已停止，候选路线评分均无效");
+            }
             const auto rounds = res.score_history.empty() ? 0 : res.score_history.size() - 1;
             sim_status_label_->setText(rounds == 0 ? result + QStringLiteral(" | 未完成有效轮次")
                 : QStringLiteral("%1 | 保留第 %2 轮 | 本轮 %3 | 最佳 %4 | %5 线程").arg(result).arg(rounds)
                     .arg(res.score_history.back(), 0, 'g', 6).arg(res.best_score, 0, 'g', 6).arg(res.last_worker_threads)
-                    + routeChangeNote(res.last_route_change));
+                    + routeChangeNote(res.last_route_change, res.worst_visit_mm));
             appendLog(sim_status_label_->text().toStdString(),
                       res.stop_reason == OptimizeStopReason::NoFiniteCandidate ? "warning" : "success");
             syncUiFromState();
@@ -1810,7 +1804,7 @@ void MainWindow::displayLatestAiRound() {
     sim_status_label_->setText(QStringLiteral("AI 轮次 %1/%2 | 本轮 %3 | 最佳 %4 | 最大位移 %5 mm | %6 线程%7")
         .arg(prog.round).arg(prog.total_rounds).arg(prog.current_score, 0, 'g', 5)
         .arg(prog.best_score, 0, 'g', 5).arg(prog.max_control_move, 0, 'g', 3).arg(prog.worker_threads)
-        .arg(prog.measuring_threads ? QStringLiteral("（测速中）") : QString()) + routeChangeNote(prog.last_route_change));
+        .arg(prog.measuring_threads ? QStringLiteral("（测速中）") : QString()) + routeChangeNote(prog.last_route_change, prog.worst_visit_mm));
     updateVisualsAndKpis();
 }
 

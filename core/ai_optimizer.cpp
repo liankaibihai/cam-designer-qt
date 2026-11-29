@@ -319,8 +319,8 @@ OptimizeResult optimize_route(
         auto normals = compute_unit_normals(pts);
         std::vector<double> cand_scores(num_cands, neg_inf);
         std::vector<GuardSummary> cand_guards(opts.guard_enable ? num_cands : 0);
-        const bool shortest_first = refinement && !opts.guard_enable;
-        std::vector<double> route_lengths(shortest_first ? num_cands : 0, std::numeric_limits<double>::infinity());
+        const bool rank_by_visits = refinement && !opts.guard_enable;
+        std::vector<VisitRank> ranks(rank_by_visits ? num_cands : 0);
         std::vector<double> candidate_ratios(num_cands, i_shared);
         const double candidate_step = step;
 
@@ -340,11 +340,10 @@ OptimizeResult optimize_route(
                 if (amp != 0.0) {
                     local_cand[idx] = orig + normals[idx] * (candidate_step * amp);
                 }
-                if (shortest_first) {
+                if (rank_by_visits) {
                     if (c == 0) {
                         cand_scores[c] = cur_score; // Keep the accepted route if no move is feasible.
-                    } else if (const auto cr = refinement->evaluate_move(local_cand)) {
-                        route_lengths[c] = cr->cum_driving_arc_mm.back();
+                    } else if (const auto cr = refinement->evaluate_move(local_cand, ranks[c])) {
                         cand_scores[c] = compute_penalty(*cr, denom, opts.expo_base, cur_a_cp, 2.0);
                     }
                 } else {
@@ -362,7 +361,7 @@ OptimizeResult optimize_route(
         const bool measuring = tuner.measuring();
         // With zero momentum, the same step on the same accepted polygon
         // generates exactly the same candidates and uses the same bounds.
-        const bool stationary_base = shortest_first && unchanged_rounds > 0;
+        const bool stationary_base = rank_by_visits && unchanged_rounds > 0;
         const bool known_rejection = stationary_base && !measuring &&
             std::find(rejected_steps.begin(), rejected_steps.end(), candidate_step) != rejected_steps.end();
         if (last_workers != num_threads && num_threads > 1) {
@@ -431,10 +430,10 @@ OptimizeResult optimize_route(
             [&](size_t a, size_t b) { return cand_scores[a] < cand_scores[b]; });
 
         const size_t unconstrained_best = best_cand_idx;
-        if (shortest_first) {
-            const auto shortest = std::min_element(valid_indices.begin(), valid_indices.end(),
-                [&](size_t a, size_t b) { return route_lengths[a] < route_lengths[b]; });
-            if (std::isfinite(route_lengths[*shortest])) best_cand_idx = *shortest;
+        if (rank_by_visits) {
+            const auto best_rank = std::min_element(valid_indices.begin(), valid_indices.end(),
+                [&](size_t a, size_t b) { return ranks[a] < ranks[b]; });
+            if (std::isfinite(ranks[*best_rank].worst_mm)) best_cand_idx = *best_rank;
         }
         bool guard_rejected = false;
         if (opts.guard_enable) {
@@ -527,9 +526,9 @@ OptimizeResult optimize_route(
         if (refinement) {
             // Smoothing, momentum and a weight pulse all propose geometry. Only
             // an accepted route may seed the next round or reach a checkpoint.
-            if (guard_rejected || (shortest_first && !std::isfinite(route_lengths[best_cand_idx]))) pts.clear();
-            const double move_length = shortest_first ? route_lengths[best_cand_idx] : std::numeric_limits<double>::infinity();
-            pts = refinement->choose(previous_pts, std::move(pts), rnd, !opts.guard_enable, move_length,
+            if (guard_rejected || (rank_by_visits && !std::isfinite(ranks[best_cand_idx].worst_mm))) pts.clear();
+            const VisitRank move_rank = rank_by_visits ? ranks[best_cand_idx] : VisitRank{};
+            pts = refinement->choose(previous_pts, std::move(pts), rnd, !opts.guard_enable, move_rank,
                                      unchanged_rounds, cancel_flag);
             if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
                 pts = previous_pts;
@@ -541,7 +540,7 @@ OptimizeResult optimize_route(
             stuck_flag = pts == previous_pts;
             if (!stuck_flag) {
                 rejected_steps.clear();
-            } else if (stationary_base && !measuring && !known_rejection && !std::isfinite(move_length)) {
+            } else if (stationary_base && !measuring && !known_rejection && !std::isfinite(move_rank.worst_mm)) {
                 rejected_steps.push_back(candidate_step);
             }
             unchanged_rounds = stuck_flag ? unchanged_rounds + 1 : 0;
@@ -597,7 +596,7 @@ OptimizeResult optimize_route(
             for (size_t j = 0; j < n; ++j) max_move = std::max(max_move, (pts[j] - previous_pts[j]).norm());
             on_round({rnd, opts.train_times, reported_score, best_score, step, i_shared,
                       best_pts, grad, pts, round_segments, max_move, num_threads, measuring, refinement.has_value(),
-                      last_route_change});
+                      last_route_change, refinement ? refinement->worst_visit_mm() : std::numeric_limits<double>::quiet_NaN()});
         }
         if (requests && requests->after_round.load()) {
             stop_reason = OptimizeStopReason::AfterRound;
@@ -626,7 +625,8 @@ OptimizeResult optimize_route(
         resume_step,
         opts.smooth_rate * (resume_step / step0),
         last_workers,
-        last_route_change
+        last_route_change,
+        refinement ? refinement->worst_visit_mm() : std::numeric_limits<double>::quiet_NaN()
     };
 }
 

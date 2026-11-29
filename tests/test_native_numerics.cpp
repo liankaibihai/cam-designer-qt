@@ -5,6 +5,7 @@
 #include "core/kinematics_cam.h"
 #include "core/project_io.h"
 #include "core/reverse_export.h"
+#include "core/route_refinement.h"
 #include "core/training_thread_tuner.h"
 
 #include <QCryptographicHash>
@@ -211,8 +212,8 @@ void checkpoint_modes() {
 void straight_route_training() {
     cam::RouteParams p;
     p.segments_num = 5;
-    p.bezier_index = 3;
-    p.i_total = 1.2;
+    p.bezier_index = 4;
+    p.i_total = 1.08;
     p.sensor_offset = {0,0};
     p.driving_offset = {0,-20};
     p.active_checkpoints = {{0,0},{60,0},{240,0},{300,0}};
@@ -262,15 +263,14 @@ void straight_route_training() {
     opts.train_times = 15;
     check_params.active_checkpoints = p.active_checkpoints;
     check_params.active_weights = p.active_weights;
-    const auto repaired = cam::optimize_route(verified, {}, p, opts, [&](const auto& progress) {
-        const auto trial = cam::evaluate_candidate_with_retry(progress.current_control, check_params, p.i_total);
-        check(trial.cp_dists.size() == 3 && trial.cp_dists.front() <= 1.01e-7 && trial.cp_dists.back() <= 1.01e-7,
-              "correcting the missed middle target lost an already-hit endpoint");
-    });
-    const auto reached = cam::evaluate_candidate_with_retry(repaired.final_control, check_params, p.i_total);
-    check(reached.cp_dists.size() == 3 && reached.cp_dists[1] < 5.0 &&
-          reached.cp_dists.front() < 1e-7 && reached.cp_dists.back() < 1e-7,
-          "a straight seed must be able to lengthen to reach an off-axis checkpoint");
+    const auto conflict = cam::optimize_route(verified, {}, p, opts);
+    check(conflict.final_control == verified && conflict.last_route_change == 0,
+          "reaching an off-axis point from a straight path must not silently add steering or travel");
+    p.i_total = 0.1;
+    const auto undersized = cam::optimize_route(verified, {}, p, opts);
+    check(undersized.stop_reason == cam::OptimizeStopReason::NoFiniteCandidate &&
+          undersized.final_control == verified && undersized.best_i_total == p.i_total,
+          "training silently changed the project's transmission ratio");
 }
 
 void shorten_route_through_fixed_visits() {
@@ -291,39 +291,92 @@ void shorten_route_through_fixed_visits() {
         const auto i = static_cast<size_t>(std::lround(fraction * (seed.sensor_path.size() - 1)));
         p.active_checkpoints.push_back(seed.sensor_path.at(i));
     }
-    auto fine_params = p;
-    fine_params.segments_num *= 2;
-    fine_params.extrap_order = cam::extrapolation_order(fine_params.segments_num, p.bezier_index);
-    const auto fine_seed = cam::evaluate_candidate_with_retry(controls, fine_params, p.i_total);
-    int last_fine_crossings = fine_seed.crossing_count;
     cam::AiOptions opts;
     opts.prefer_short_route = true;
     opts.train_times = 132;
     opts.worker_threads = 1;
+    const auto fixed = cam::optimize_route(controls, {}, p, opts);
+    const auto exact = cam::evaluate_forward_with_retry(fixed.final_control, p, p.i_total);
+    check(exact.max_cp_dist <= 1.01e-7, "training displaced an exact pin");
+
+    // Give the four interior visits a measured initial offset, as in a saved project.
+    for (size_t k = 1; k + 1 < p.active_checkpoints.size(); ++k) p.active_checkpoints[k].y += 0.65;
+    const auto measured_seed = cam::evaluate_forward_with_retry(controls, p, p.i_total);
+    auto fine_params = p;
+    fine_params.segments_num *= 2;
+    fine_params.extrap_order = cam::extrapolation_order(fine_params.segments_num, p.bezier_index);
+    const auto fine_seed = cam::evaluate_forward_with_retry(controls, fine_params, p.i_total);
+    auto previous_coarse = measured_seed, previous_fine = fine_seed;
+    auto previous_tracking = cam::dense_route_tracking(controls, p, measured_seed).value();
+    auto verify = [&](const auto& current, const auto& previous_geometry) {
+        const auto current_peaks = std::minmax_element(current.steer_rad.begin(), current.steer_rad.end());
+        const auto previous_peaks = std::minmax_element(previous_geometry.steer_rad.begin(), previous_geometry.steer_rad.end());
+        check(*current_peaks.first + 1e-12 >= *previous_peaks.first && *current_peaks.second <= *previous_peaks.second + 1e-12,
+              "directional steering peak grew");
+        for (size_t k = 0; k < current.terms.size(); ++k)
+            check(current.terms[k] <= previous_geometry.terms[k] + 1e-12 * std::max(1.0, previous_geometry.terms[k]),
+                  "shorter geometry traded away a native penalty");
+        for (size_t k = 0; k < current.cp_dists.size(); ++k)
+            check(current.cp_dists[k] <= previous_geometry.cp_dists[k] + 1.01e-7, "individual visit regressed");
+        check(current.max_pressure_angle_deg <= previous_geometry.max_pressure_angle_deg + 1e-10 &&
+              current.i_total_used == previous_geometry.i_total_used, "mechanical limits changed");
+    };
     auto previous = controls;
     int last_change = 0;
     const auto solution = cam::optimize_route(controls, {}, p, opts, [&](const auto& progress) {
         if (previous != progress.current_control) {
-            const auto current = cam::evaluate_candidate_with_retry(progress.current_control, p, p.i_total);
-            check(current.cp_dists.size() == p.active_checkpoints.size() && current.max_cp_dist <= 1.01e-7,
-                  "coordinated move lost an exact sensor visit");
-            check(current.crossing_count <= seed.crossing_count &&
-                  current.max_pressure_angle_deg <= seed.max_pressure_angle_deg + 1e-8, "cam limits changed");
-            const auto fine = cam::evaluate_candidate_with_retry(progress.current_control, fine_params, p.i_total);
-            check(fine.crossing_count <= last_fine_crossings && fine.cp_dists.size() == fine_seed.cp_dists.size() &&
-                  fine.max_pressure_angle_deg <= fine_seed.max_pressure_angle_deg + 1e-8,
-                  "cam failed the denser verification grid");
-            for (size_t k = 0; k < fine.cp_dists.size(); ++k)
-                check(fine.cp_dists[k] <= fine_seed.cp_dists[k] + 1.01e-7, "dense check lost a sensor target");
-            last_fine_crossings = fine.crossing_count;
+            const auto current = cam::evaluate_forward_with_retry(progress.current_control, p, p.i_total);
+            const auto fine = cam::evaluate_forward_with_retry(progress.current_control, fine_params, p.i_total);
+            verify(current, previous_coarse);
+            verify(fine, previous_fine);
+            const auto tracking = cam::dense_route_tracking(progress.current_control, p, current).value();
+            check(tracking.closure_mm.first <= previous_tracking.closure_mm.first + 1.01e-7 && tracking.closure_mm.second <= previous_tracking.closure_mm.second + 1.01e-7,
+                  "shortening increased the dense reverse tracking error");
+            for (size_t k = 0; k < tracking.visits.size(); ++k)
+                check(tracking.visits[k] <= previous_tracking.visits[k] + 1.01e-7, "replayed cam missed a protected visit");
+            previous_coarse = current;
+            previous_fine = fine;
+            previous_tracking = tracking;
             previous = progress.current_control;
             last_change = progress.round;
         }
         check(progress.last_route_change == last_change, "reported progress on an unchanged route");
     });
     const auto final = cam::evaluate_candidate_with_retry(solution.final_control, p, p.i_total);
-    check(final.cum_driving_arc_mm.back() < seed.cum_driving_arc_mm.back() - 1.0 &&
-          solution.last_route_change == last_change, "joint search failed to shorten the pinned bend");
+    check(final.max_cp_dist < measured_seed.max_cp_dist && solution.last_route_change == last_change,
+          "joint search failed to improve an ordered sensor visit");
+}
+
+void longer_route_can_correct_a_visit() {
+    cam::RouteParams p;
+    p.segments_num = 50;
+    p.bezier_index = 5;
+    p.extrap_order = cam::extrapolation_order(50, 5);
+    p.cp_match_mode = 2;
+    p.sensor_offset = {0, 0};
+    p.driving_offset = {0, -27};
+    p.i_total = 1.86;
+    // The seed stops early. A shallow arc reaches the endpoint and middle target.
+    const std::array start_x{0.0, 38.75, 74.5, 124.5, 166.0, 198.125, 213.5, 259.375, 308.0};
+    const std::array y_error{0, -1, 3, 6, 6, 2, 4, 6, 0};
+    std::vector<cam::Vec2> start, corrected;
+    for (size_t k = 0; k < start_x.size(); ++k) {
+        const double t = static_cast<double>(k) / (start_x.size() - 1);
+        const double y = 20.0 * std::pow(std::sin(cam::kPi * t), 2);
+        start.emplace_back(start_x[k], y + y_error[k]);
+        corrected.emplace_back(312.0 * t, y);
+    }
+    const auto course = cam::evaluate_forward_with_retry(corrected, p);
+    for (double fraction : {0.0, 0.5, 1.0})
+        p.active_checkpoints.push_back(course.sensor_path.at(std::lround(fraction * (course.sensor_path.size() - 1))));
+    p.active_weights.assign(3, 10);
+    const auto seed = cam::evaluate_forward_with_retry(start, p);
+    cam::RouteRefinement search(p, start);
+    cam::VisitRank rank;
+    const auto candidate = search.evaluate_move(corrected, rank);
+    check(candidate && candidate->cum_driving_arc_mm.back() > seed.cum_driving_arc_mm.back() + 2.0 &&
+          seed.max_cp_dist > 4.0 && candidate->max_cp_dist < 1e-7, "rejected a longer route correcting the visits");
+    check(search.choose(start, corrected, 1, false, rank) == corrected, "a verified detour was discarded");
 }
 
 void training_thread_selection() {
@@ -491,6 +544,7 @@ int main(int argc, char** argv) {
         checkpoint_modes();
         straight_route_training();
         shorten_route_through_fixed_visits();
+        longer_route_can_correct_a_visit();
         training_thread_selection();
         profile_scores();
     } catch (const std::exception& e) {

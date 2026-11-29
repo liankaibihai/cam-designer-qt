@@ -19,6 +19,17 @@ ReverseResult simulate_vehicle_icr(
     const Vec2& start_front = Vec2{0.0, 0.0},
     const SimOptions& sim_opts = SimOptions{});
 
+std::pair<double, double> compute_reverse_errors(const ForwardResult& forward, const ReverseResult& reverse);
+struct RouteTracking {
+    std::pair<double, double> closure_mm; // Front wheel and sensor.
+    std::vector<double> visits;
+    std::vector<Vec2> offsets;
+    int cam_crossings = 0;
+    double pressure_deg = 0.0;
+};
+std::optional<RouteTracking> dense_route_tracking(
+    const std::vector<Vec2>& controls, RouteParams params, const ForwardResult& preview, bool score_cam = true);
+
 ReverseAutoDenseResult run_reverse_simulation_auto_dense(
     const CamProject& project,
     const std::vector<double>* cached_theta = nullptr,

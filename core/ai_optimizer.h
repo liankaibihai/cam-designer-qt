@@ -37,6 +37,7 @@ struct OptimizeResult {
     double resume_smooth_rate = 0.0;
     int last_worker_threads = 0;
     int last_route_change = -1; // 0 is the seed, -1 is the native score search.
+    double worst_visit_mm = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct OptimizeProgress {
@@ -55,6 +56,7 @@ struct OptimizeProgress {
     bool measuring_threads = false;
     bool ordered_checkpoints = false;
     int last_route_change = -1;
+    double worst_visit_mm = std::numeric_limits<double>::quiet_NaN();
 };
 
 std::vector<Vec2> compute_unit_normals(const std::vector<Vec2>& points);

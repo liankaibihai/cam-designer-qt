@@ -2,6 +2,7 @@
 
 #include "core/curve.h"
 #include "core/forward_scoring.h"
+#include "core/geometry_checks.h"
 #include "core/kinematics_cam.h"
 
 #include <algorithm>
@@ -149,7 +150,84 @@ bool valid_reverse_track(const ReverseResult& result) {
         && std::all_of(result.front_route.begin(), result.front_route.end(), finite)
         && std::all_of(result.sensor_path.begin(), result.sensor_path.end(), finite);
 }
+
+int reverse_density(size_t controls, size_t cam_samples, int segments) {
+    if (cam_samples >= 80000) return segments;
+    const int target = static_cast<int>(std::ceil(100000.0 / static_cast<double>(cam_samples) * segments));
+    return std::max(segments, std::min(max_segments_for_controls(controls), target));
+}
+
+ReverseResult reverse_from_profile(const ForwardResult& fwd, const RouteParams& params, std::vector<double>* theta = nullptr) {
+    SimOptions sim_opts;
+    sim_opts.strict_acos_unwrap = true;
+    sim_opts.force_last_two_pi = true;
+    sim_opts.steer_min_rad = 1e-11;
+    sim_opts.sin_clamp = false;
+    sim_opts.i_total_override = (fwd.i_total_used > 0.0) ? fwd.i_total_used : params.i_total;
+
+    auto [thetas, steers] = reverse_cam_to_steer(fwd.theo_cam, params, sim_opts);
+    ReverseResult rev = simulate_vehicle_icr(thetas, steers, params, fwd.front_route.front(), sim_opts);
+    if (theta) *theta = std::move(thetas);
+    return rev;
+}
+
 } // namespace
+
+std::pair<double, double> compute_reverse_errors(
+    const ForwardResult& fwd,
+    const ReverseResult& rev) {
+    const size_t n = std::min(fwd.front_route.size(), rev.front_route.size());
+    double front_max = 0.0;
+    double sensor_max = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        front_max = std::max(front_max, (fwd.front_route[i] - rev.front_route[i]).norm());
+        if (i < fwd.sensor_path.size() && i < rev.sensor_path.size()) {
+            sensor_max = std::max(sensor_max, (fwd.sensor_path[i] - rev.sensor_path[i]).norm());
+        }
+    }
+    return {front_max, sensor_max};
+}
+
+namespace {
+std::optional<RouteTracking> tracking_on_profile(const ForwardResult& forward, const RouteParams& params) {
+    if (forward.theo_cam.size() < 2 || forward.front_route.empty()) return {};
+    auto reverse = reverse_from_profile(forward, params);
+    if (!valid_reverse_track(reverse) || reverse.sensor_path.size() < forward.sensor_path.size()) return {};
+    RouteTracking result;
+    result.closure_mm = compute_reverse_errors(forward, reverse);
+    result.cam_crossings = forward.crossing_count;
+    result.pressure_deg = forward.max_pressure_angle_deg;
+    // The remainder is the cam return stroke, after the finish checkpoint.
+    reverse.sensor_path.resize(forward.sensor_path.size());
+    auto match = match_checkpoints(reverse.sensor_path, params);
+    if (match.dists.size() != params.active_checkpoints.size() || match.arc_positions.size() < 2) return {};
+    for (size_t k = 0; k < match.dists.size(); ++k) {
+        if (!std::isfinite(match.dists[k]) || !std::isfinite(match.arc_positions[k]) ||
+            (k && match.arc_positions[k] <= match.arc_positions[k - 1])) return {};
+        result.offsets.push_back(match.proj_points[k] - params.active_checkpoints[k]);
+    }
+    result.visits = std::move(match.dists);
+    return result;
+}
+} // namespace
+
+std::optional<RouteTracking> dense_route_tracking(
+    const std::vector<Vec2>& controls, RouteParams params, const ForwardResult& preview, bool score_cam) {
+    if (preview.theo_cam.size() < 2 || preview.front_route.empty()) return {};
+    const int density = reverse_density(controls.size(), preview.theo_cam.size(), params.segments_num);
+    ForwardResult dense;
+    const ForwardResult* forward = &preview;
+    params.i_total = preview.i_total_used;
+    if (density > params.segments_num) {
+        params.segments_num = density;
+        params.extrap_order = extrapolation_order(density, params.bezier_index);
+        params.compute_full_metrics = score_cam;
+        dense = evaluate_forward_with_retry(controls, params, params.i_total);
+        if (dense.theo_cam.size() < 2 || dense.front_route.empty() || dense.i_total_used != params.i_total) return {};
+        forward = &dense;
+    }
+    return tracking_on_profile(*forward, params);
+}
 
 ReverseAutoDenseResult run_reverse_simulation_auto_dense(
     const CamProject& project,
@@ -210,19 +288,15 @@ ReverseAutoDenseResult run_reverse_simulation_auto_dense(
     }
 
     int cur_segs = std::max(3, work.segments_num);
-    if (n_cam < 80000) {
-        int max_segs = max_segments_for_controls(work.control_points.size());
-        int raw_target = static_cast<int>(std::ceil((100000.0 / static_cast<double>(n_cam)) * static_cast<double>(cur_segs)));
-        int target_segs = std::max({3, cur_segs, std::min(max_segs, raw_target)});
-        if (target_segs > cur_segs) {
-            work.segments_num = target_segs;
-            RouteParams p_dense = build_route_params(work);
-            ForwardResult fwd_dense = evaluate_forward_with_retry(work.control_points, p_dense);
-            if (!fwd_dense.theo_cam.empty()) {
-                fwd = std::move(fwd_dense);
-                if (fwd.i_total_used > work.i_total) work.i_total = fwd.i_total_used;
-                out.was_auto_densified = true;
-            }
+    const int target_segs = reverse_density(work.control_points.size(), n_cam, cur_segs);
+    if (target_segs > cur_segs) {
+        work.segments_num = target_segs;
+        RouteParams p_dense = build_route_params(work);
+        ForwardResult fwd_dense = evaluate_forward_with_retry(work.control_points, p_dense);
+        if (!fwd_dense.theo_cam.empty()) {
+            fwd = std::move(fwd_dense);
+            if (fwd.i_total_used > work.i_total) work.i_total = fwd.i_total_used;
+            out.was_auto_densified = true;
         }
     }
 
@@ -232,15 +306,8 @@ ReverseAutoDenseResult run_reverse_simulation_auto_dense(
     }
 
     RouteParams p_final = build_route_params(work);
-    SimOptions sim_opts;
-    sim_opts.strict_acos_unwrap = true;
-    sim_opts.force_last_two_pi = true;
-    sim_opts.steer_min_rad = 1e-11;
-    sim_opts.sin_clamp = false;
-    sim_opts.i_total_override = (fwd.i_total_used > 0.0) ? fwd.i_total_used : work.i_total;
-
-    auto [thetas, steers] = reverse_cam_to_steer(fwd.theo_cam, p_final, sim_opts);
-    ReverseResult rev = simulate_vehicle_icr(thetas, steers, p_final, fwd.front_route.front(), sim_opts);
+    std::vector<double> thetas;
+    auto rev = reverse_from_profile(fwd, p_final, &thetas);
     rev.cam_profile = fwd.theo_cam;
 
     if (!valid_reverse_track(rev)) {
