@@ -13,7 +13,13 @@ namespace {
 
 constexpr double kEpsZero = 1e-9;
 constexpr double kEpsMono = 1e-10;
+constexpr double kMinTwiceArea = 1e-18;
 constexpr double kMaxRadius = std::numeric_limits<double>::infinity();
+
+double radius_from_sides(double first_edge, double next_edge, double chord, double twice_area) {
+    const double radius = (first_edge * next_edge * chord) / (2.0 * twice_area);
+    return std::isfinite(radius) && radius > 0.0 ? radius : kMaxRadius;
+}
 
 bool segments_intersect_proper(const Vec2& a1, const Vec2& a2, const Vec2& b1, const Vec2& b2, double eps) {
     if (std::max(a1.x, a2.x) < std::min(b1.x, b2.x) - eps ||
@@ -49,24 +55,46 @@ bool segments_intersect_proper(const Vec2& a1, const Vec2& a2, const Vec2& b1, c
 } // namespace
 
 double norm_energy(const std::vector<double>& values) {
-    size_t n = values.size();
-    if (n == 0) return std::numeric_limits<double>::quiet_NaN();
     double s2 = 0.0;
     for (double v : values) s2 += v * v;
-    return std::sqrt(s2 / static_cast<double>(n)) * static_cast<double>(n);
+    return norm_energy_from_squares(s2, values.size());
+}
+
+double norm_energy_from_squares(double sum_sq, size_t count) {
+    if (count == 0) return std::numeric_limits<double>::quiet_NaN();
+    const double samples = static_cast<double>(count);
+    return std::sqrt(sum_sq / samples) * samples;
 }
 
 double circumradius(const Vec2& p0, const Vec2& p1, const Vec2& p2) {
-    double ux = p1.x - p0.x, uy = p1.y - p0.y;
-    double vx = p2.x - p0.x, vy = p2.y - p0.y;
-    double twice_area = std::abs(ux * vy - uy * vx);
-    if (twice_area < 1e-18) return kMaxRadius;
-    double a = std::hypot(ux, uy);
-    double b = (p2 - p1).norm();
-    double c = std::hypot(vx, vy);
-    double r = (a * b * c) / (2.0 * twice_area);
-    if (!std::isfinite(r) || r <= 0.0) return kMaxRadius;
-    return r;
+    const Vec2 first_edge = p1 - p0;
+    const Vec2 chord = p2 - p0;
+    const double twice_area = std::abs(first_edge.cross(chord));
+    if (twice_area < kMinTwiceArea) return kMaxRadius;
+    return radius_from_sides(first_edge.norm(), (p2 - p1).norm(), chord.norm(), twice_area);
+}
+
+double closed_profile_curvature_energy(const std::vector<Vec2>& profile) {
+    if (profile.size() < 4) return std::numeric_limits<double>::quiet_NaN();
+    const size_t edges = profile.size() - 1;
+    Vec2 edge = profile[1] - profile[0];
+    double edge_length = edge.norm();
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < edges; ++i) {
+        const Vec2& next = i + 2 < profile.size() ? profile[i + 2] : profile[1];
+        const Vec2 next_edge = next - profile[i + 1];
+        const double next_length = next_edge.norm();
+        const Vec2 chord = next - profile[i];
+        const double twice_area = std::abs(edge.cross(chord));
+        if (twice_area >= kMinTwiceArea) {
+            const double curvature = 1.0 / radius_from_sides(edge_length, next_length, chord.norm(), twice_area);
+            sum_sq += curvature * curvature;
+        }
+        // Consecutive triangles use the same edge and its already rounded length.
+        edge = next_edge;
+        edge_length = next_length;
+    }
+    return norm_energy_from_squares(sum_sq, edges);
 }
 
 double point_to_line_dist(const Vec2& p, const Vec2& a, const Vec2& b) {

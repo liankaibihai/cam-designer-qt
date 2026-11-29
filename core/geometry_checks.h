@@ -34,7 +34,10 @@ struct CheckpointMatchCache {
 };
 
 double norm_energy(const std::vector<double>& values);
+double norm_energy_from_squares(double sum_sq, size_t count);
 double circumradius(const Vec2& p0, const Vec2& p1, const Vec2& p2);
+// The last sample duplicates the first. Use one curvature sample per edge.
+double closed_profile_curvature_energy(const std::vector<Vec2>& profile);
 double point_to_line_dist(const Vec2& p, const Vec2& a, const Vec2& b);
 double point_to_segment_dist(const Vec2& p, const Vec2& a, const Vec2& b);
 SegmentProj project_point_to_segment(

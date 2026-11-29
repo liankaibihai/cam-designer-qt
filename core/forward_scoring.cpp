@@ -27,11 +27,6 @@ std::vector<double> central_diff(const std::vector<double>& values) {
 
 namespace {
 
-double sample_energy(double sum_sq, size_t samples) {
-    const double count = static_cast<double>(samples);
-    return std::sqrt(sum_sq / count) * count;
-}
-
 RouteSteerMetrics route_and_steer_metrics(
     const std::vector<Vec2>& front_route,
     const std::vector<double>& steer_rad,
@@ -208,22 +203,11 @@ ForwardResult evaluate_forward_impl(
         push_d2_sq += d2 * d2;
         previous_delta = delta;
     }
-    const double t5 = sample_energy(push_d1_sq, push.size() - 1);
-    const double t6 = sample_energy(push_d2_sq, push.size() - 2);
+    const double t5 = norm_energy_from_squares(push_d1_sq, push.size() - 1);
+    const double t6 = norm_energy_from_squares(push_d2_sq, push.size() - 2);
 
     double qnan = std::numeric_limits<double>::quiet_NaN();
-    double t7 = qnan;
-    size_t n_cam = res.theo_cam.size();
-    if (n_cam >= 4) {
-        double sum_sq = 0.0;
-        for (size_t i = 0; i < n_cam - 1; ++i) {
-            const auto& next = i + 2 < n_cam ? res.theo_cam[i + 2] : res.theo_cam[1];
-            double rc = circumradius(res.theo_cam[i], res.theo_cam[i + 1], next);
-            const double kappa = rc > 0.0 ? 1.0 / rc : 0.0;
-            sum_sq += kappa * kappa;
-        }
-        t7 = sample_energy(sum_sq, n_cam - 1);
-    }
+    const double t7 = closed_profile_curvature_energy(res.theo_cam);
 
     double t8 = 0.0;
     size_t n_act = res.actual_cam.size();
@@ -242,7 +226,7 @@ ForwardResult evaluate_forward_impl(
                 const double ratio = ideal_seg / length;
                 sum_sq += ratio * ratio;
             }
-            t8 = sample_energy(sum_sq, n_act);
+            t8 = norm_energy_from_squares(sum_sq, n_act);
         }
     }
     res.arclength_term = t8;
@@ -266,7 +250,7 @@ ForwardResult evaluate_forward_impl(
             turn_sq += turn * turn;
             previous = current;
         }
-        t10 = sample_energy(turn_sq, n_act - 1);
+        t10 = norm_energy_from_squares(turn_sq, n_act - 1);
     }
 
     double t11 = qnan;
@@ -285,7 +269,7 @@ ForwardResult evaluate_forward_impl(
             if (std::isfinite(cosine)) peak_rad = std::max(peak_rad, angle);
         }
         if (peak_rad >= 0.0) res.max_pressure_angle_deg = peak_rad * 180.0 / kPi;
-        t11 = sample_energy(pressure_sq, n_act);
+        t11 = norm_energy_from_squares(pressure_sq, n_act);
     }
 
     res.terms = {

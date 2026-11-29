@@ -149,6 +149,14 @@ void curves_and_intersections() {
     check(hits.first == 2 && hits.second == std::vector<int>({1,0,0,0,0,0}), "scaled crossing tolerance or flags");
     near(1.0/cam::circumradius({0,0},{1e-5,0},{1e-5,1e-8}), 199999.9, 1e-5, "tiny nondegenerate triangle");
     check(std::isinf(cam::circumradius({0,0},{1,0},{2,0})), "collinear radius sentinel");
+    const std::vector<cam::Vec2> closed{{0,0},{1,0},{2,0},{2,1},{0,1},{0,0}};
+    std::vector<double> curvature;
+    for (size_t i = 0; i + 1 < closed.size(); ++i) {
+        const auto& next = i + 2 < closed.size() ? closed[i + 2] : closed[1];
+        curvature.push_back(1.0 / cam::circumradius(closed[i], closed[i + 1], next));
+    }
+    check(cam::closed_profile_curvature_energy(closed) == cam::norm_energy(curvature),
+          "closed curvature must include the seam and treat collinear edges as zero curvature");
 }
 
 void checkpoint_modes() {
