@@ -38,11 +38,14 @@ double bernstein_weight(double t, double omt, int degree, int k, double binomial
 }
 
 // Candidate coordinates change, but the window weights depend only on degree and sampling.
-// Each thread keeps one sampling configuration, with at most 1 MiB of coefficient data.
+// Each cached sampling configuration uses at most 1 MiB of coefficient data.
 class WindowWeightCache {
 public:
+    bool matches(int segments, int max_degree) const {
+        return segments == segments_ && max_degree == max_degree_;
+    }
     void configure(int segments, int max_degree) {
-        if (segments == segments_ && max_degree == max_degree_) return;
+        if (matches(segments, max_degree)) return;
         segments_ = segments;
         max_degree_ = max_degree;
         remaining_ = capacity;
@@ -140,10 +143,17 @@ std::vector<Vec2> generate_route_curve(
 
     const size_t num_out = static_cast<size_t>(total_steps) + 1;
     const size_t slots = num_out * static_cast<size_t>(K);
-    // Keep small window grids per worker. Larger geometries use temporary storage.
-    thread_local SampledWindows cached;
+    // Route optimization alternates between its search and verification grids.
+    // Keep both small grids local to this worker; larger grids use temporary storage.
+    struct Grid { WindowWeightCache weights; SampledWindows samples; };
+    thread_local std::array<Grid, 2> grids;
+    thread_local size_t recent = 0;
+    const int degree = std::min(n - 1, K);
+    if (!grids[recent].weights.matches(S, degree)) recent = 1 - recent;
+    auto& weight_cache = grids[recent].weights;
+    weight_cache.configure(S, degree);
     SampledWindows temporary;
-    auto& windows = slots <= kCachedWindowSlots ? cached : temporary;
+    auto& windows = slots <= kCachedWindowSlots ? grids[recent].samples : temporary;
     const bool reuse = windows.ready && windows.segments == S && windows.order == K &&
                        windows.controls.size() == work.size();
     windows.ready = false;
@@ -153,8 +163,6 @@ std::vector<Vec2> generate_route_curve(
         windows.has_weight.resize(num_out);
     }
 
-    thread_local WindowWeightCache weight_cache;
-    weight_cache.configure(S, std::min(n - 1, K));
     for (int w = 3; w <= w_end; ++w) {
         int i_start_1b = std::max(1, w - K);
         int i_end_1b = std::min(n, w);

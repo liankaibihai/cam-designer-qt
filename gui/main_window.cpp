@@ -58,6 +58,11 @@ namespace cam::gui {
 
 namespace {
 
+QString routeChangeNote(int round) {
+    if (round < 0) return {};
+    return round == 0 ? QStringLiteral(" | 沿用起始路线") : QStringLiteral(" | 路线最近更新于第 %1 轮").arg(round);
+}
+
 bool savePrimaryCam(const CamProject& project, const std::string& path, std::string& error) {
     if (path.empty()) return false;
     std::vector<ProjectDiagnostic> diagnostics;
@@ -1767,7 +1772,8 @@ void MainWindow::onStartAi() {
             const auto rounds = res.score_history.empty() ? 0 : res.score_history.size() - 1;
             sim_status_label_->setText(rounds == 0 ? result + QStringLiteral(" | 未完成有效轮次")
                 : QStringLiteral("%1 | 保留第 %2 轮 | 本轮 %3 | 最佳 %4 | %5 线程").arg(result).arg(rounds)
-                    .arg(res.score_history.back(), 0, 'g', 6).arg(res.best_score, 0, 'g', 6).arg(res.last_worker_threads));
+                    .arg(res.score_history.back(), 0, 'g', 6).arg(res.best_score, 0, 'g', 6).arg(res.last_worker_threads)
+                    + routeChangeNote(res.last_route_change));
             appendLog(sim_status_label_->text().toStdString(),
                       res.stop_reason == OptimizeStopReason::NoFiniteCandidate ? "warning" : "success");
             syncUiFromState();
@@ -1804,7 +1810,7 @@ void MainWindow::displayLatestAiRound() {
     sim_status_label_->setText(QStringLiteral("AI 轮次 %1/%2 | 本轮 %3 | 最佳 %4 | 最大位移 %5 mm | %6 线程%7")
         .arg(prog.round).arg(prog.total_rounds).arg(prog.current_score, 0, 'g', 5)
         .arg(prog.best_score, 0, 'g', 5).arg(prog.max_control_move, 0, 'g', 3).arg(prog.worker_threads)
-        .arg(prog.measuring_threads ? QStringLiteral("（测速中）") : QString()));
+        .arg(prog.measuring_threads ? QStringLiteral("（测速中）") : QString()) + routeChangeNote(prog.last_route_change));
     updateVisualsAndKpis();
 }
 

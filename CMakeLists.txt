@@ -20,6 +20,7 @@ set(CAM_CORE_SOURCES
     core/forward_scoring.cpp
     core/ai_optimizer.cpp
     core/route_refinement.cpp
+    core/route_descent.cpp
     core/reverse_export.cpp
     core/route_editing.cpp
     core/cam_package.cpp

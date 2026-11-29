@@ -36,6 +36,7 @@ struct OptimizeResult {
     double resume_step = 0.0;
     double resume_smooth_rate = 0.0;
     int last_worker_threads = 0;
+    int last_route_change = -1; // 0 is the seed, -1 is the native score search.
 };
 
 struct OptimizeProgress {
@@ -53,6 +54,7 @@ struct OptimizeProgress {
     int worker_threads = 0;
     bool measuring_threads = false;
     bool ordered_checkpoints = false;
+    int last_route_change = -1;
 };
 
 std::vector<Vec2> compute_unit_normals(const std::vector<Vec2>& points);

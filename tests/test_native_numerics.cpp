@@ -248,6 +248,15 @@ void straight_route_training() {
     const auto straight = cam::evaluate_candidate_with_retry(verified, check_params, p.i_total);
     near(straight.max_cp_dist, 0.0, 1e-7, "straight route must still visit every target");
 
+    cam::OptimizeStopRequests stop;
+    stop.at_local_optimum.store(true);
+    opts.train_times = 1000;
+    const auto plateau = cam::optimize_route(verified, {}, p, opts, nullptr, nullptr, &stop);
+    check(plateau.stop_reason == cam::OptimizeStopReason::AtLocalOptimum &&
+          plateau.final_control == verified && plateau.last_route_change == 0 &&
+          plateau.score_history.size() > verified.size() && plateau.score_history.size() <= 1000,
+          "local stop must try the available joint moves before returning the original straight route");
+
     p.active_checkpoints = {{0,0},{150,40},{300,0}};
     p.active_weights.assign(3, 10);
     opts.train_times = 15;
@@ -262,6 +271,59 @@ void straight_route_training() {
     check(reached.cp_dists.size() == 3 && reached.cp_dists[1] < 5.0 &&
           reached.cp_dists.front() < 1e-7 && reached.cp_dists.back() < 1e-7,
           "a straight seed must be able to lengthen to reach an off-axis checkpoint");
+}
+
+void shorten_route_through_fixed_visits() {
+    const std::vector<cam::Vec2> controls{{0,0},{40,0},{80,8},{110,40},{140,75},{170,85},{210,55},
+                                          {245,10},{280,-10},{315,-28},{350,-12},{385,0},{430,0}};
+    cam::RouteParams p;
+    p.segments_num = 50;
+    p.bezier_index = 3;
+    p.extrap_order = cam::extrapolation_order(p.segments_num, p.bezier_index);
+    p.cp_match_mode = 2;
+    p.driving_offset = {-8,-32};
+    p.sensor_offset = {12,0};
+    p.i_total = 1.8;
+    const auto seed = cam::evaluate_candidate_with_retry(controls, p, p.i_total);
+    // Pin six exact sensor visits on an S-bend. The single-control search
+    // left this entire control polygon unchanged.
+    for (double fraction : {0.0, 0.2, 0.43, 0.71, 0.88, 1.0}) {
+        const auto i = static_cast<size_t>(std::lround(fraction * (seed.sensor_path.size() - 1)));
+        p.active_checkpoints.push_back(seed.sensor_path.at(i));
+    }
+    auto fine_params = p;
+    fine_params.segments_num *= 2;
+    fine_params.extrap_order = cam::extrapolation_order(fine_params.segments_num, p.bezier_index);
+    const auto fine_seed = cam::evaluate_candidate_with_retry(controls, fine_params, p.i_total);
+    int last_fine_crossings = fine_seed.crossing_count;
+    cam::AiOptions opts;
+    opts.prefer_short_route = true;
+    opts.train_times = 132;
+    opts.worker_threads = 1;
+    auto previous = controls;
+    int last_change = 0;
+    const auto solution = cam::optimize_route(controls, {}, p, opts, [&](const auto& progress) {
+        if (previous != progress.current_control) {
+            const auto current = cam::evaluate_candidate_with_retry(progress.current_control, p, p.i_total);
+            check(current.cp_dists.size() == p.active_checkpoints.size() && current.max_cp_dist <= 1.01e-7,
+                  "coordinated move lost an exact sensor visit");
+            check(current.crossing_count <= seed.crossing_count &&
+                  current.max_pressure_angle_deg <= seed.max_pressure_angle_deg + 1e-8, "cam limits changed");
+            const auto fine = cam::evaluate_candidate_with_retry(progress.current_control, fine_params, p.i_total);
+            check(fine.crossing_count <= last_fine_crossings && fine.cp_dists.size() == fine_seed.cp_dists.size() &&
+                  fine.max_pressure_angle_deg <= fine_seed.max_pressure_angle_deg + 1e-8,
+                  "cam failed the denser verification grid");
+            for (size_t k = 0; k < fine.cp_dists.size(); ++k)
+                check(fine.cp_dists[k] <= fine_seed.cp_dists[k] + 1.01e-7, "dense check lost a sensor target");
+            last_fine_crossings = fine.crossing_count;
+            previous = progress.current_control;
+            last_change = progress.round;
+        }
+        check(progress.last_route_change == last_change, "reported progress on an unchanged route");
+    });
+    const auto final = cam::evaluate_candidate_with_retry(solution.final_control, p, p.i_total);
+    check(final.cum_driving_arc_mm.back() < seed.cum_driving_arc_mm.back() - 1.0 &&
+          solution.last_route_change == last_change, "joint search failed to shorten the pinned bend");
 }
 
 void training_thread_selection() {
@@ -428,6 +490,7 @@ int main(int argc, char** argv) {
         curves_and_intersections();
         checkpoint_modes();
         straight_route_training();
+        shorten_route_through_fixed_visits();
         training_thread_selection();
         profile_scores();
     } catch (const std::exception& e) {
