@@ -1,6 +1,7 @@
 #include "core/route_refinement.h"
 
 #include "core/forward_scoring.h"
+#include "core/training_workers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -188,7 +189,12 @@ struct LocalModel {
 } // namespace
 
 std::vector<Vec2> RouteRefinement::coupled_descent(const std::vector<Vec2>& current, VisitRank best_alternative,
-                                                  size_t knots, const std::atomic<bool>* cancel) {
+                                                  size_t knots, TrainingWorkers* workers, const std::function<bool()>& interrupted) {
+    const auto stopping = [&] { return interrupted && interrupted(); };
+    const auto run_jobs = [&](size_t count, const auto& job) {
+        if (workers) workers->for_each(count, job);
+        else for (size_t j = 0; j < count; ++j) job(j);
+    };
     const double spacing = accepted_.cum_driving_arc_mm.back() / static_cast<double>(current.size() - 1);
     if (!(spacing > 0.0) || !std::isfinite(spacing)) return {};
     const size_t dimensions = 2 * knots;
@@ -221,21 +227,28 @@ std::vector<Vec2> RouteRefinement::coupled_descent(const std::vector<Vec2>& curr
     // Central differences over a small fraction of the control spacing are
     // less sensitive to a change of roller contact than a one-sided probe.
     const double h = std::max(1e-6, spacing / 4096.0);
-    std::vector<double> probe(dimensions);
-    for (size_t j = 0; j < dimensions; ++j) {
-        if (cancel && cancel->load(std::memory_order_relaxed)) return {};
+    std::atomic<bool> invalid_probe{false};
+    // Each worker writes a different column. Build the model completely
+    // before forming a direction or changing the accepted route.
+    run_jobs(dimensions, [&](size_t j) {
+        if (stopping() || invalid_probe.load(std::memory_order_relaxed)) return;
+        std::vector<double> probe(dimensions);
         probe[j] = h;
         const auto plus = sample(move_controls(current, probe));
+        if (stopping()) return;
         probe[j] = -h;
         const auto minus = sample(move_controls(current, probe));
-        probe[j] = 0.0;
-        if (!plus || !minus) return {};
+        if (!plus || !minus) {
+            invalid_probe.store(true, std::memory_order_relaxed);
+            return;
+        }
         for (size_t k = 0; k < targets.size(); ++k)
             model.hits[k][j] = (plus->miss[k] - minus->miss[k]) * (0.5 / h);
         model.length[j] = (plus->length - minus->length) / (2.0 * h);
         for (size_t k = 0; k < goals.size(); ++k)
             model.slopes[k][j] = (plus->metrics[k] - minus->metrics[k]) / (2.0 * h);
-    }
+    });
+    if (stopping() || invalid_probe.load(std::memory_order_relaxed)) return {};
     // Descend the sensor misses first. Each sampling grid gets equal weight
     // even when the cheaper reverse model has a larger discretization error.
     std::vector<double> aim(dimensions);
@@ -252,41 +265,58 @@ std::vector<Vec2> RouteRefinement::coupled_descent(const std::vector<Vec2>& curr
     }
     model.pin_exact_visits(targets);
     auto common = model.common_gradient(*start, targets);
-    auto try_direction = [&](std::vector<double> step, double radius) -> std::vector<Vec2> {
-        const double largest = largest_displacement(step);
-        if (!(largest > 1e-10) || !std::isfinite(largest)) return {};
-        for (double& x : step) x *= -radius / largest;
-        model.project(step, *start, targets, goals);
-        for (int attempt = 0; attempt < 6 && largest_displacement(step) <= spacing; ++attempt) {
-            if (cancel && cancel->load(std::memory_order_relaxed)) break;
-            auto proposal = move_controls(current, step);
-            if (accept(proposal, best_alternative)) return proposal;
-            const auto actual = sample(proposal);
-            if (!actual) break;
-            std::vector<double> correction(dimensions);
-            model.project(correction, *actual, targets, goals);
-            if (dot(correction, correction) < 1e-16) break;
-            for (size_t j = 0; j < dimensions; ++j) step[j] += correction[j];
-        }
-        return {};
-    };
-    // A tight constraint on one bend need not prevent correcting another.
-    for (int level = 1; level <= 10; ++level) {
-        if (cancel && cancel->load(std::memory_order_relaxed)) return {};
-        const double radius = std::ldexp(spacing, -level);
-        for (const auto* objective : {&common, &aim, &model.length}) {
-            if (objective->empty()) continue;
-            for (size_t blocks : {1u, 2u}) {
-                for (size_t b = 0; b < blocks; ++b) {
-                    std::vector<double> direction(dimensions);
-                    const size_t first = 2 * (knots * b / blocks);
-                    const size_t last = 2 * (knots * (b + 1) / blocks);
-                    std::copy(objective->begin() + first, objective->begin() + last, direction.begin() + first);
-                    auto proposal = try_direction(std::move(direction), radius);
-                    if (!proposal.empty()) return proposal;
-                }
+    // Keep the original search order even when jobs complete out of order.
+    // Later jobs stop as soon as an earlier direction has passed validation.
+    std::vector<std::vector<double>> directions;
+    for (const auto* objective : {&common, &aim, &model.length}) {
+        if (objective->empty()) continue;
+        for (size_t blocks : {1u, 2u}) {
+            for (size_t b = 0; b < blocks; ++b) {
+                std::vector<double> direction(dimensions);
+                const size_t first = 2 * (knots * b / blocks);
+                const size_t last = 2 * (knots * (b + 1) / blocks);
+                std::copy(objective->begin() + first, objective->begin() + last, direction.begin() + first);
+                directions.push_back(std::move(direction));
             }
         }
+    }
+    const size_t trials = 10 * directions.size();
+    const size_t batch = workers ? workers->count() : 1;
+    for (size_t first = 0; first < trials && !stopping(); first += batch) {
+        const size_t count = std::min(batch, trials - first);
+        std::vector<std::vector<Vec2>> proposals(count);
+        std::atomic<size_t> winner{count};
+        run_jobs(count, [&](size_t i) {
+            const auto superseded = [&] { return stopping() || i > winner.load(std::memory_order_relaxed); };
+            if (superseded()) return;
+            const size_t index = first + i;
+            const double radius = std::ldexp(spacing, -1 - static_cast<int>(index / directions.size()));
+            auto step = directions[index % directions.size()];
+            const double largest = largest_displacement(step);
+            if (!(largest > 1e-10) || !std::isfinite(largest)) return;
+            for (double& x : step) x *= -radius / largest;
+            model.project(step, *start, targets, goals);
+            for (int attempt = 0; attempt < 6 && !superseded() && largest_displacement(step) <= spacing; ++attempt) {
+                auto proposal = move_controls(current, step);
+                VisitRank rank;
+                if (evaluate_move(proposal, rank) && rank <= best_alternative) {
+                    proposals[i] = std::move(proposal);
+                    size_t earlier = winner.load(std::memory_order_relaxed);
+                    while (i < earlier && !winner.compare_exchange_weak(earlier, i, std::memory_order_relaxed)) {}
+                    return;
+                }
+                if (superseded()) return;
+                const auto actual = sample(proposal);
+                if (!actual) break;
+                std::vector<double> correction(dimensions);
+                model.project(correction, *actual, targets, goals);
+                if (dot(correction, correction) < 1e-16) break;
+                for (size_t j = 0; j < dimensions; ++j) step[j] += correction[j];
+            }
+        });
+        const size_t i = winner.load(std::memory_order_relaxed);
+        if (stopping()) return {};
+        if (i < count && accept(proposals[i], best_alternative)) return std::move(proposals[i]);
     }
     return {};
 }

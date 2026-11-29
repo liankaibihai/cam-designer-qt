@@ -70,6 +70,7 @@ OptimizeResult optimize_route(
     const std::function<void(const OptimizeProgress&)>& on_round = nullptr,
     const std::atomic<bool>* cancel_flag = nullptr,
     const OptimizeStopRequests* requests = nullptr,
-    const std::function<void(int, const std::vector<Vec2>&, const std::vector<Vec2>&, double)>& on_checkpoint = {});
+    const std::function<void(int, const std::vector<Vec2>&, const std::vector<Vec2>&, double)>& on_checkpoint = {},
+    const std::function<void(int)>& on_joint_search = {});
 
 } // namespace cam

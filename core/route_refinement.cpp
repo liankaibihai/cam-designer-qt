@@ -257,8 +257,10 @@ bool RouteRefinement::completed_sweep(size_t unchanged_rounds) const {
 
 std::vector<Vec2> RouteRefinement::choose(const std::vector<Vec2>& current, std::vector<Vec2> candidate,
                                           size_t round, bool try_shortcuts, VisitRank candidate_rank,
-                                          size_t unchanged_rounds, const std::atomic<bool>* cancel) {
-    if (!valid()) return current;
+                                          size_t unchanged_rounds, TrainingWorkers* workers,
+                                          const std::function<bool()>& interrupted,
+                                          const std::function<void(int)>& on_joint_search) {
+    if (!valid() || (interrupted && interrupted())) return current;
     if (try_shortcuts) {
         // Finish a full shortcut cycle on the same polygon before switching
         // grids. Changing a productive search direction early can lead to a
@@ -267,9 +269,10 @@ std::vector<Vec2> RouteRefinement::choose(const std::vector<Vec2>& current, std:
         const size_t grids = expanded_search_ ? resolutions_.size() : 1;
         if (round % (current.size() - 2) == 0 && tried_resolutions_ < grids) {
             const size_t knots = resolutions_[tried_resolutions_++];
-            auto coupled = coupled_descent(current, candidate_rank, knots, cancel);
+            if (on_joint_search) on_joint_search(static_cast<int>(round));
+            auto coupled = coupled_descent(current, candidate_rank, knots, workers, interrupted);
             if (!coupled.empty()) return coupled;
-            if (cancel && cancel->load(std::memory_order_relaxed)) return current;
+            if (interrupted && interrupted()) return current;
         }
         // Once an unchanged polygon has seen every centre, width and strength,
         // this shortcut is a repeat. New grids above can still escape the stall.

@@ -258,6 +258,17 @@ void straight_route_training() {
           plateau.score_history.size() > verified.size() && plateau.score_history.size() <= 1000,
           "local stop must try the available joint moves before returning the original straight route");
 
+    cam::OptimizeStopRequests user_stop;
+    int interrupted_round = 0;
+    opts.worker_threads = 2;
+    const auto interrupted = cam::optimize_route(verified, {}, p, opts, nullptr, nullptr, &user_stop, {}, [&](int round) {
+        interrupted_round = round;
+        user_stop.after_round.store(true);
+    });
+    check(interrupted_round > 0 && interrupted.stop_reason == cam::OptimizeStopReason::AfterRound &&
+          interrupted.score_history.size() == static_cast<size_t>(interrupted_round) &&
+          interrupted.final_control == verified, "stopping joint search published an unfinished round");
+
     p.active_checkpoints = {{0,0},{150,40},{300,0}};
     p.active_weights.assign(3, 10);
     opts.train_times = 15;

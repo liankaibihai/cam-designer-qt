@@ -400,7 +400,7 @@ void MainWindow::setupUi() {
 
         ai_btn_ = mk_btn(QStringLiteral("AI设计"), "AI_Button");
         stop_btn_ = mk_btn(QStringLiteral("停止"), "Stop_Button");
-        stop_btn_->setToolTip(QStringLiteral("当前这一轮结束后停止"));
+        stop_btn_->setToolTip(QStringLiteral("保留已验收路线后停止训练"));
         wait_btn_ = mk_btn(QStringLiteral("等待"), "Wait_Button");
         wait_btn_->setToolTip(QStringLiteral("下一次局部最优时停止"));
 
@@ -1676,18 +1676,25 @@ void MainWindow::onStartAi() {
         std::string last_save_error;
         AppState preview_state;
         preview_state.project = snap_proj;
+        int previewed_route_change = -1;
         OptimizeResult res = optimize_route(
             snap_proj.control_points,
             snap_proj.gradient,
             snap_params,
             snap_opts,
-            [this, &preview_state](const OptimizeProgress& prog) {
+            [this, &preview_state, &previewed_route_change](const OptimizeProgress& prog) {
                 if (closing_.load()) return;
-                AiPreview frame{prog, handle_ai_progress_tick(preview_state, prog)};
+                AiPreview frame{prog, {}};
+                if (!prog.ordered_checkpoints || previewed_route_change != prog.last_route_change) {
+                    frame.forward = handle_ai_progress_tick(preview_state, prog);
+                    previewed_route_change = prog.last_route_change;
+                }
                 bool enqueue;
                 {
                     std::lock_guard lock(ai_preview_mutex_);
                     enqueue = !ai_preview_.has_value();
+                    if (prog.ordered_checkpoints && !frame.forward && ai_preview_)
+                        frame.forward = std::move(ai_preview_->forward);
                     ai_preview_ = std::move(frame);
                 }
                 if (enqueue) QMetaObject::invokeMethod(this, &MainWindow::displayLatestAiRound, Qt::QueuedConnection);
@@ -1711,6 +1718,12 @@ void MainWindow::onStartAi() {
                     }, Qt::QueuedConnection);
                 }
                 last_save_error = std::move(error);
+            },
+            [this, total = snap_opts.train_times](int round) {
+                QMetaObject::invokeMethod(this, [this, round, total] {
+                    if (closing_.load() || !state_.ai_running || ai_stop_requests_.after_round.load()) return;
+                    sim_status_label_->setText(QStringLiteral("AI 轮次 %1/%2 | 正在加密校验联合移动").arg(round).arg(total));
+                }, Qt::QueuedConnection);
             });
 
         CamProject final_project = snap_proj;
@@ -1785,7 +1798,8 @@ void MainWindow::displayLatestAiRound() {
     const auto& prog = frame->progress;
     state_.project.control_points = std::move(frame->progress.current_control);
     state_.project.gradient = std::move(frame->progress.current_gradient);
-    state_.forward_result = std::move(frame->forward);
+    const bool redraw = !prog.ordered_checkpoints || frame->forward.has_value();
+    if (redraw) state_.forward_result = std::move(frame->forward);
     if (std::isfinite(prog.i_total_shared) && prog.i_total_shared > state_.project.i_total + 1e-9) {
         state_.project.i_total = prog.i_total_shared;
         field_edits_.at("i_total")->setText(QString::number(state_.project.i_total, 'g', 12));
@@ -1793,7 +1807,7 @@ void MainWindow::displayLatestAiRound() {
     state_.has_valid_forward = state_.forward_result && !state_.forward_result->front_route.empty();
     state_.dirty = true;
     track_canvas_->setAiGradientStep(prog.step);
-    if (state_.edit_mode == 1) {
+    if (redraw && state_.edit_mode == 1) {
         const QSignalBlocker blocker(data_table_);
         for (int row = 0; row < data_table_->rowCount(); ++row) {
             const auto& pt = state_.project.control_points.at(row);
@@ -1805,7 +1819,7 @@ void MainWindow::displayLatestAiRound() {
         .arg(prog.round).arg(prog.total_rounds).arg(prog.current_score, 0, 'g', 5)
         .arg(prog.best_score, 0, 'g', 5).arg(prog.max_control_move, 0, 'g', 3).arg(prog.worker_threads)
         .arg(prog.measuring_threads ? QStringLiteral("（测速中）") : QString()) + routeChangeNote(prog.last_route_change, prog.worst_visit_mm));
-    updateVisualsAndKpis();
+    if (redraw) updateVisualsAndKpis();
 }
 
 void MainWindow::onStopAi() {
@@ -1817,7 +1831,8 @@ void MainWindow::onStopAi() {
     }
     const bool stop = !ai_stop_requests_.after_round.load();
     setAiStopRequests(stop, false);
-    appendLog(stop ? "已按下停止；AI 会在当前轮结束后停止" : "已取消停止，继续训练",
+    if (stop) sim_status_label_->setText(QStringLiteral("正在停止，保留已验收路线…"));
+    appendLog(stop ? "已请求停止训练，保留已验收路线" : "已取消停止，继续训练",
               stop ? "warning" : "normal");
 }
 

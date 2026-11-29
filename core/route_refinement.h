@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/reverse_export.h"
-#include <atomic>
 #include <compare>
+#include <functional>
 
 namespace cam {
+
+class TrainingWorkers;
 
 int short_route_segments(int requested, size_t controls);
 // Twelve native penalties plus directional steering peaks, pressure, turning,
@@ -40,7 +42,9 @@ public:
     std::optional<ForwardResult> evaluate_move(const std::vector<Vec2>& proposal, VisitRank& rank) const;
     std::vector<Vec2> choose(const std::vector<Vec2>& current, std::vector<Vec2> candidate,
                              size_t round, bool try_shortcuts, VisitRank candidate_rank,
-                             size_t unchanged_rounds = 0, const std::atomic<bool>* cancel = nullptr);
+                             size_t unchanged_rounds = 0, TrainingWorkers* workers = nullptr,
+                             const std::function<bool()>& interrupted = {},
+                             const std::function<void(int)>& on_joint_search = {});
 
 private:
     struct VerificationGrid {
@@ -51,7 +55,7 @@ private:
                                           ForwardResult* verified, RouteTracking* tracking) const;
     bool accept(const std::vector<Vec2>& proposal, VisitRank best_alternative);
     std::vector<Vec2> coupled_descent(const std::vector<Vec2>& current, VisitRank best_alternative,
-                                      size_t knots, const std::atomic<bool>* cancel);
+                                      size_t knots, TrainingWorkers* workers, const std::function<bool()>& interrupted);
     std::vector<Vec2> straighten(const std::vector<Vec2>& controls, size_t round) const;
     void fit_visits(std::vector<Vec2>& controls) const;
     RouteParams params_;

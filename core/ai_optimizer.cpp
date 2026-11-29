@@ -5,16 +5,14 @@
 #include "core/geometry_checks.h"
 #include "core/route_refinement.h"
 #include "core/training_thread_tuner.h"
+#include "core/training_workers.h"
 
 #include <QThread>
-#include <QThreadPool>
-#include <QtConcurrentRun>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <exception>
 #include <limits>
 
 namespace cam {
@@ -112,7 +110,8 @@ OptimizeResult optimize_route(
     const std::function<void(const OptimizeProgress&)>& on_round,
     const std::atomic<bool>* cancel_flag,
     const OptimizeStopRequests* requests,
-    const std::function<void(int, const std::vector<Vec2>&, const std::vector<Vec2>&, double)>& on_checkpoint) {
+    const std::function<void(int, const std::vector<Vec2>&, const std::vector<Vec2>&, double)>& on_checkpoint,
+    const std::function<void(int)>& on_joint_search) {
     size_t n = control_points.size();
     std::vector<Vec2> pts = control_points;
     std::vector<Vec2> grad = (gradient_init.size() == n)
@@ -232,13 +231,20 @@ OptimizeResult optimize_route(
     TrainingThreadTuner tuner(
         std::min(fixed_workers ? fixed_workers : logical, static_cast<int>(evaluation_order.size())),
         fixed_workers ? 0 : opts.train_times);
-    QThreadPool pool;
-    std::vector<QFuture<void>> worker_tasks;
+    TrainingWorkers workers;
+    const auto interrupted = [&] {
+        return (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) ||
+               (requests && requests->after_round.load(std::memory_order_relaxed));
+    };
     int last_workers = 0;
 
     for (int rnd = 1; rnd <= opts.train_times; ++rnd) {
         if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
             cancelled = true;
+            break;
+        }
+        if (refinement && requests && requests->after_round.load(std::memory_order_relaxed)) {
+            stop_reason = OptimizeStopReason::AfterRound;
             break;
         }
 
@@ -330,7 +336,7 @@ OptimizeResult optimize_route(
         std::atomic<size_t> next_evaluation{0};
         auto evaluate_candidates = [&] {
             std::vector<Vec2> local_cand = base_moved;
-            while (!cancel_flag || !cancel_flag->load(std::memory_order_relaxed)) {
+            while (!(refinement ? interrupted() : cancel_flag && cancel_flag->load(std::memory_order_relaxed))) {
                 const size_t job = next_evaluation.fetch_add(1, std::memory_order_relaxed);
                 if (job >= evaluation_order.size()) break;
                 const size_t c = evaluation_order[job];
@@ -364,42 +370,23 @@ OptimizeResult optimize_route(
         const bool stationary_base = rank_by_visits && unchanged_rounds > 0;
         const bool known_rejection = stationary_base && !measuring &&
             std::find(rejected_steps.begin(), rejected_steps.end(), candidate_step) != rejected_steps.end();
-        if (last_workers != num_threads && num_threads > 1) {
-            pool.setMaxThreadCount(num_threads - 1);
-            worker_tasks.reserve(num_threads - 1);
-        }
+        if (workers.count() != num_threads) workers.set_count(num_threads);
         using Clock = std::chrono::steady_clock;
         const auto start = measuring ? Clock::now() : Clock::time_point{};
         if (known_rejection) {
             cand_scores.front() = cur_score;
-        } else if (num_threads == 1) {
-            evaluate_candidates();
         } else {
-            // Start the whole team together. The coordinating thread also
-            // claims candidates while the pool works through the same queue.
-            std::exception_ptr error;
-            try {
-                for (int i = 1; i < num_threads; ++i)
-                    worker_tasks.push_back(QtConcurrent::run(&pool, evaluate_candidates));
-                evaluate_candidates();
-            } catch (...) {
-                error = std::current_exception();
-            }
-            for (auto& task : worker_tasks) {
-                try {
-                    task.waitForFinished();
-                } catch (...) {
-                    if (!error) error = std::current_exception();
-                }
-            }
-            worker_tasks.clear();
-            if (error) std::rethrow_exception(error);
+            workers.run(num_threads, evaluate_candidates);
         }
 
         if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
             cancelled = true;
             pts = previous_pts;
             grad = previous_grad;
+            break;
+        }
+        if (refinement && interrupted()) {
+            stop_reason = OptimizeStopReason::AfterRound;
             break;
         }
 
@@ -529,12 +516,14 @@ OptimizeResult optimize_route(
             if (guard_rejected || (rank_by_visits && !std::isfinite(ranks[best_cand_idx].worst_mm))) pts.clear();
             const VisitRank move_rank = rank_by_visits ? ranks[best_cand_idx] : VisitRank{};
             pts = refinement->choose(previous_pts, std::move(pts), rnd, !opts.guard_enable, move_rank,
-                                     unchanged_rounds, cancel_flag);
-            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                                     unchanged_rounds, &workers, interrupted, on_joint_search);
+            const bool closing = cancel_flag && cancel_flag->load(std::memory_order_relaxed);
+            if (closing || (pts == previous_pts && interrupted())) {
                 pts = previous_pts;
                 grad = previous_grad;
                 i_shared = previous_ratio;
-                cancelled = true;
+                cancelled = closing;
+                if (!closing) stop_reason = OptimizeStopReason::AfterRound;
                 break;
             }
             stuck_flag = pts == previous_pts;
