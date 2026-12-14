@@ -54,7 +54,7 @@ struct OptimizeProgress {
     double max_control_move = 0.0;
     int worker_threads = 0;
     bool measuring_threads = false;
-    bool ordered_checkpoints = false;
+    bool protected_route = false;
     int last_route_change = -1;
     double worst_visit_mm = std::numeric_limits<double>::quiet_NaN();
 };

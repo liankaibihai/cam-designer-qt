@@ -358,6 +358,9 @@ std::vector<ProjectDiagnostic> lint_project(const CamProject& proj) {
 
 RouteParams build_route_params(const CamProject& proj) {
     RouteParams rp;
+    // Project visits use the ordered sensor projections in both AI modes
+    // and when fitting a route from the check-in points.
+    rp.cp_match_mode = 2;
     int max_segs = max_segments_for_controls(proj.control_points.size());
     rp.segments_num = clamp_int(proj.segments_num, 3, max_segs);
     rp.bezier_index = std::max(2, proj.bezier_index);

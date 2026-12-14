@@ -318,9 +318,7 @@ ForwardResult evaluate_candidate_with_retry(
 ForwardResult evaluate_project_forward(CamProject& project) {
     // The desktop handler (0x140052541) scales its tolerance with the project ratio.
     const double tolerance = std::max(1.0, std::abs(project.i_total)) * 1e-9;
-    auto params = build_route_params(project);
-    params.cp_match_mode = 2;
-    auto result = retry_if_ratio_exceeded(project.control_points, std::move(params), tolerance, true);
+    auto result = retry_if_ratio_exceeded(project.control_points, build_route_params(project), tolerance, true);
     if (!result.front_route.empty()) project.i_total = result.i_total_used;
     return result;
 }

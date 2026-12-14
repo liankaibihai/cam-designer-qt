@@ -5,6 +5,7 @@
 #include "core/kinematics_cam.h"
 #include "core/project_io.h"
 #include "core/reverse_export.h"
+#include "core/route_editing.h"
 #include "core/route_refinement.h"
 #include "core/training_thread_tuner.h"
 
@@ -207,6 +208,62 @@ void checkpoint_modes() {
     auto repaired = cam::match_checkpoints({{0,0},{0,2},{2,1},{2,1},{2,1},{1,1},{3,1},{1,3},{2,0}},params);
     check(repaired.matched_indices[3] == 7, "mode 4 monotonic repair");
     near(repaired.dists[3],std::sqrt(0.1),1e-12,"repaired distance");
+}
+
+void project_checkpoints_on_overlapping_legs() {
+    cam::CamProject project;
+    project.sensor_x = 0.0;
+    project.control_points_num = 50;
+    project.bezier_index = 3;
+    auto add_checkpoint = [&](double x, double y) {
+        cam::Checkpoint cp;
+        cp.x = x;
+        cp.y = y;
+        cp.order = static_cast<int>(project.checkpoints.size()) + 1;
+        project.checkpoints.push_back(cp);
+    };
+    for (int i = 0; i < 14; ++i) add_checkpoint(i * 100.0, 0.0);
+    for (int i = 13; i >= 5; --i) add_checkpoint(i * 100.0, 40.0);
+
+    std::vector<cam::Vec2> track;
+    for (size_t i = 0; i < 21; ++i) {
+        const auto& cp = project.checkpoints[i];
+        track.emplace_back(cp.x, cp.y);
+        if (i == 13) {
+            track.emplace_back(1400, 0);
+            track.emplace_back(1400, 40);
+        }
+    }
+    auto detour = track;
+    detour.insert(detour.end(), {{700,0}, {600,0}, {500,0}, {500,40}, {600,40}, {500,40}});
+    auto params = cam::build_route_params(project);
+    const auto ordered = cam::match_checkpoints(detour, params);
+    params.cp_match_mode = 0;
+    const auto legacy = cam::match_checkpoints(detour, params);
+    near(legacy.dists[21], 40.0, 1e-10, "fixture must reproduce early match on the wrong leg");
+    near(ordered.dists[7], 0.0, 1e-10, "checkpoint 8 moved off its outbound leg");
+    near(ordered.dists[21], 0.0, 1e-10, "checkpoint 22 must match its own return leg");
+    check(ordered.arc_positions[21] > legacy.arc_positions[21] && ordered.arc_positions[21] > ordered.arc_positions[20],
+          "checkpoint 22 matched before the correct leg");
+
+    track.insert(track.end(), {{600,40}, {500,40}});
+    project.control_points = track;
+    const auto old = project.checkpoints;
+    project.checkpoints[21].x = old[7].x;
+    project.checkpoints[21].y = old[7].y;
+    check(cam::smart_commit_checkpoints(old, project, track) == cam::CheckpointCommitAction::RebuildRoute,
+          "the visit to checkpoint 8 cannot satisfy moved checkpoint 22");
+    project.checkpoints[21] = old[21];
+    project.checkpoints[21].y += 2.0;
+    check(cam::smart_commit_checkpoints(old, project, track) == cam::CheckpointCommitAction::RecalcForwardOnly,
+          "small correction on the correct leg needlessly rebuilt the route");
+
+    project.checkpoints = old;
+    const auto initialized = cam::create_control_points_from_checkpoints(project);
+    check(initialized.ok, "cannot fit a route from ordered outbound and return checkpoints");
+    const auto forward = cam::evaluate_forward_with_retry(project.control_points, cam::build_route_params(project));
+    check(initialized.pass2_cp_dists == forward.cp_dists && forward.cp_arc_positions[20] < forward.cp_arc_positions[21],
+          "route fitting and forward scoring disagree about checkpoint 22");
 }
 
 void straight_route_training() {
@@ -553,6 +610,7 @@ int main(int argc, char** argv) {
         return_curve_sample_count();
         curves_and_intersections();
         checkpoint_modes();
+        project_checkpoints_on_overlapping_legs();
         straight_route_training();
         shorten_route_through_fixed_visits();
         longer_route_can_correct_a_visit();

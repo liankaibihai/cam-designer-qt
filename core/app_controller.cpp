@@ -284,9 +284,7 @@ std::optional<ForwardResult> handle_ai_progress_tick(
 
     CamProject preview_proj = state.project;
     preview_proj.segments_num = std::clamp(progress.segments_num, 3, 80);
-    RouteParams params = build_route_params(preview_proj);
-    if (progress.ordered_checkpoints) params.cp_match_mode = 2;
-    ForwardResult preview_fwd = evaluate_forward_with_retry(preview_proj.control_points, params);
+    ForwardResult preview_fwd = evaluate_forward_with_retry(preview_proj.control_points, build_route_params(preview_proj));
 
     if (preview_fwd.i_total_used > state.project.i_total) {
         state.project.i_total = preview_fwd.i_total_used;

@@ -566,7 +566,7 @@ void MainWindow::setupUi() {
         short_route_ = new QCheckBox(QStringLiteral("打卡优先"), settings);
         short_route_->setObjectName(QStringLiteral("preferShortRoute"));
         short_route_->setChecked(true);
-        short_route_->setToolTip(QStringLiteral("按顺序核对正算和凸轮反推的传感器路线，优先减小打卡偏差。精度相当时选较短路线。取消勾选可使用原版综合评分搜索。"));
+        short_route_->setToolTip(QStringLiteral("两种模式都按顺序计算打卡距离。勾选后优先减少正反推打卡偏差，取消勾选后按原版综合评分选路线。"));
         all_input_widgets_.push_back(short_route_);
         row->addWidget(short_route_);
         row->addWidget(training_threads_);
@@ -1618,9 +1618,7 @@ void MainWindow::onStartAi() {
     const RouteParams snap_params = build_route_params(training);
     if (short_route_->isChecked())
         training.segments_num = short_route_segments(snap_params.segments_num, training.control_points.size());
-    auto display_params = build_route_params(training);
-    if (short_route_->isChecked()) display_params.cp_match_mode = 2;
-    const auto initial = evaluate_forward_with_retry(training.control_points, display_params);
+    const auto initial = evaluate_forward_with_retry(training.control_points, build_route_params(training));
     if (!initial.geometry_error.empty()) {
         appendLog("无法启动 AI 设计：" + initial.geometry_error, "warning");
         return;
@@ -1685,7 +1683,7 @@ void MainWindow::onStartAi() {
             [this, &preview_state, &previewed_route_change](const OptimizeProgress& prog) {
                 if (closing_.load()) return;
                 AiPreview frame{prog, {}};
-                if (!prog.ordered_checkpoints || previewed_route_change != prog.last_route_change) {
+                if (!prog.protected_route || previewed_route_change != prog.last_route_change) {
                     frame.forward = handle_ai_progress_tick(preview_state, prog);
                     previewed_route_change = prog.last_route_change;
                 }
@@ -1693,7 +1691,7 @@ void MainWindow::onStartAi() {
                 {
                     std::lock_guard lock(ai_preview_mutex_);
                     enqueue = !ai_preview_.has_value();
-                    if (prog.ordered_checkpoints && !frame.forward && ai_preview_)
+                    if (prog.protected_route && !frame.forward && ai_preview_)
                         frame.forward = std::move(ai_preview_->forward);
                     ai_preview_ = std::move(frame);
                 }
@@ -1798,7 +1796,7 @@ void MainWindow::displayLatestAiRound() {
     const auto& prog = frame->progress;
     state_.project.control_points = std::move(frame->progress.current_control);
     state_.project.gradient = std::move(frame->progress.current_gradient);
-    const bool redraw = !prog.ordered_checkpoints || frame->forward.has_value();
+    const bool redraw = !prog.protected_route || frame->forward.has_value();
     if (redraw) state_.forward_result = std::move(frame->forward);
     if (std::isfinite(prog.i_total_shared) && prog.i_total_shared > state_.project.i_total + 1e-9) {
         state_.project.i_total = prog.i_total_shared;

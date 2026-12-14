@@ -2,34 +2,13 @@
 
 #include "core/curve.h"
 #include "core/forward_scoring.h"
+#include "core/geometry_checks.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <limits>
 
 namespace cam {
-
-namespace {
-
-double dist_point_to_polyline(const Vec2& p, const std::vector<Vec2>& poly) {
-    if (poly.empty()) return std::numeric_limits<double>::infinity();
-    if (poly.size() == 1) return (p - poly[0]).norm();
-    double best = std::numeric_limits<double>::infinity();
-    for (size_t i = 0; i + 1 < poly.size(); ++i) {
-        Vec2 ab = poly[i + 1] - poly[i];
-        double seg_sq = ab.norm2();
-        Vec2 q = poly[i];
-        if (seg_sq > 1e-18) {
-            double t = std::max(0.0, std::min(1.0, (p - poly[i]).dot(ab) / seg_sq));
-            q = poly[i] + ab * t;
-        }
-        best = std::min(best, (p - q).norm());
-    }
-    return best;
-}
-
-} // namespace
 
 Vec2 sensor_world_offset(const Vec2& direction, const Vec2& sensor_offset) {
     return {
@@ -233,35 +212,35 @@ CheckpointCommitAction smart_commit_checkpoints(
     if (old_checkpoints == new_cps) return CheckpointCommitAction::Unchanged;
 
     size_t n_max = std::max(old_checkpoints.size(), new_cps.size());
-    std::vector<Vec2> newly_enabled;
+    std::vector<size_t> changed_visits;
+    size_t next_visit = 0;
     bool removed_active = false;
 
     for (size_t i = 0; i < n_max; ++i) {
         bool old_act = (i < old_checkpoints.size()) && old_checkpoints[i].is_active();
         bool new_act = (i < new_cps.size()) && new_cps[i].is_active();
-        if (old_act && !new_act) {
-            removed_active = true;
-        } else if (new_act && !old_act) {
-            newly_enabled.push_back({new_cps[i].x, new_cps[i].y});
-        } else if (old_act && new_act) {
-            if (old_checkpoints[i].x != new_cps[i].x || old_checkpoints[i].y != new_cps[i].y) {
-                newly_enabled.push_back({new_cps[i].x, new_cps[i].y});
-            }
+        if (old_act && !new_act) removed_active = true;
+        if (new_act) {
+            if (!old_act || old_checkpoints[i].x != new_cps[i].x || old_checkpoints[i].y != new_cps[i].y)
+                changed_visits.push_back(next_visit);
+            ++next_visit;
         }
     }
 
     if (removed_active || new_proj.control_points.size() < 2 || prev_sensor_path.empty()) {
         return CheckpointCommitAction::RebuildRoute;
     }
-    if (newly_enabled.empty()) {
+    if (changed_visits.empty()) {
         return CheckpointCommitAction::RecalcForwardOnly;
     }
 
-    double max_dist = 0.0;
-    for (const auto& pt : newly_enabled) {
-        max_dist = std::max(max_dist, dist_point_to_polyline(pt, prev_sensor_path));
-    }
-    return (max_dist <= 10.0) ? CheckpointCommitAction::RecalcForwardOnly : CheckpointCommitAction::RebuildRoute;
+    const auto match = match_checkpoints(prev_sensor_path, build_route_params(new_proj));
+    const bool in_order = std::adjacent_find(match.arc_positions.begin(), match.arc_positions.end(),
+        [](double before, double after) { return !(before < after); }) == match.arc_positions.end();
+    const bool close_enough = in_order && std::all_of(changed_visits.begin(), changed_visits.end(), [&](size_t visit) {
+        return visit < match.dists.size() && match.dists[visit] <= 10.0;
+    });
+    return close_enough ? CheckpointCommitAction::RecalcForwardOnly : CheckpointCommitAction::RebuildRoute;
 }
 
 ControlPointDragSession::ControlPointDragSession(CamProject& proj, const ForwardResult* prev_fwd)
