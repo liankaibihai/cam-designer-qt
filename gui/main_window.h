@@ -48,6 +48,7 @@ protected:
 
 private slots:
     void onCreateRouteFromCheckpoints();
+    void onResetCalculation();
     void onOpenProject();
     void onSaveProject();
     void onExportContour();
@@ -72,6 +73,8 @@ private slots:
     void onCarPartDragAction(int part, double body_x, double body_y, int phase);
 
 private:
+    enum class RouteAction { Create, Reset };
+    bool rebuildRoute(RouteAction action);
     void setupUi();
     QFrame* makeTopCard(const QString& title, QWidget* body, QWidget* header_extra = nullptr);
     QLineEdit* makeFieldEdit(const std::string& field_name, bool is_vehicle_reverse_tint = false);
@@ -125,7 +128,6 @@ private:
     QTimer* reverse_debounce_timer_ = nullptr;
     QTimer training_refresh_timer_;
     QElapsedTimer training_clock_;
-    qint64 last_training_ms_ = 0;
 
     // Header
     QLabel* sim_status_label_ = nullptr;
@@ -134,6 +136,7 @@ private:
 
     // Card 1: 按钮
     QPushButton* create_btn_ = nullptr;
+    QPushButton* reset_btn_ = nullptr;
     QPushButton* input_btn_ = nullptr;
     QPushButton* export_btn_ = nullptr;
     QLineEdit* file_name_edit_ = nullptr;

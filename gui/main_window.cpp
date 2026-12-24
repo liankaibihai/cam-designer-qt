@@ -348,6 +348,8 @@ void MainWindow::setupUi() {
         };
 
         create_btn_ = mk_btn(QStringLiteral("创建"), "Create_Button", true);
+        reset_btn_ = mk_btn(QStringLiteral("重置"), "Reset_Button");
+        reset_btn_->setToolTip(QStringLiteral("按当前打卡点重建控制点，清零梯度和训练进度。保留参数，不写入文件。可用 Ctrl+Z 撤销。"));
         input_btn_ = mk_btn(QStringLiteral("导入"), "Input_Button");
         export_btn_ = mk_btn(QStringLiteral("导出"), "Export_Button");
 
@@ -440,6 +442,7 @@ void MainWindow::setupUi() {
         gl->addWidget(line_num_edit_, 4, 2, Qt::AlignVCenter);
 
         connect(create_btn_, &QPushButton::clicked, this, &MainWindow::onCreateRouteFromCheckpoints);
+        connect(reset_btn_, &QPushButton::clicked, this, &MainWindow::onResetCalculation);
         connect(input_btn_, &QPushButton::clicked, this, &MainWindow::onOpenProject);
         connect(export_btn_, &QPushButton::clicked, this, &MainWindow::onExportContour);
         connect(ai_btn_, &QPushButton::clicked, this, &MainWindow::onStartAi);
@@ -451,7 +454,7 @@ void MainWindow::setupUi() {
         connect(add_line_btn_, &QPushButton::clicked, this, &MainWindow::onInsertPoint);
         connect(del_line_btn_, &QPushButton::clicked, this, &MainWindow::onDeletePoint);
 
-        tlay->addWidget(makeTopCard(QStringLiteral("按钮"), body), 3);
+        tlay->addWidget(makeTopCard(QStringLiteral("按钮"), body, reset_btn_), 3);
     }
 
     // --- Card 2: 小车参数 (stretch 6, exact 6x6 vertical-left + horizontal-right) ---
@@ -797,6 +800,7 @@ void MainWindow::updateReverseTints() {
 
 void MainWindow::updateEditingLock() {
     const bool editable = !anim_playing_ && !state_.ai_running;
+    reset_btn_->setEnabled(editable && state_.view_mode == 0);
     for (auto* input : all_input_widgets_) input->setEnabled(editable);
     file_name_edit_->setEnabled(editable);
     export_format_combo_->setEnabled(editable);
@@ -872,6 +876,7 @@ void MainWindow::syncUiFromState() {
     }
 
     toggle_points_btn_->setText(QStringLiteral("切换数据"));
+    updateEditingLock();
     updateReverseTints();
     populatePointsTable();
     updating_ui_ = false;
@@ -952,7 +957,7 @@ void MainWindow::updateMessagePanel(const std::string& active_field) {
     }
 
     const auto* cam = displayedCamResult();
-    const auto elapsed_ms = state_.ai_running ? training_clock_.elapsed() : last_training_ms_;
+    const auto elapsed_ms = state_.ai_running ? training_clock_.elapsed() : state_.training.elapsed_ms;
     oss << "【当前工程指标】\n"
         << "· 训练时长：" << QString::number(elapsed_ms / 1000.0, 'f', 3).toStdString() << " sec\n"
         << "· 凸轮最大压力角：";
@@ -1051,7 +1056,7 @@ bool MainWindow::openProjectFile(const std::string& path, bool interactive) {
         return false;
     }
 
-    last_training_ms_ = 0;
+    state_.training = {};
     state_.project = std::move(imp.proj);
     state_.route_created_from_checkpoints = false;
     state_.baseline_project = state_.project;
@@ -1160,37 +1165,67 @@ void MainWindow::onSaveProject() {
     appendLog("已保存: " + QFileInfo(QString::fromStdString(saved_path)).fileName().toStdString(), "success");
 }
 
-void MainWindow::onCreateRouteFromCheckpoints() {
+bool MainWindow::rebuildRoute(RouteAction action) {
     if (state_.view_mode == 1) {
-        appendLog("请先切回正向，再创建工程", "warning");
-        return;
+        appendLog("请先切回正向计算，再重建路线", "warning");
+        return false;
     }
     if (state_.ai_running || anim_playing_ || dragInProgress()) {
-        appendLog("创建已取消：请先结束训练、动画或拖动", "warning");
-        return;
+        appendLog("请先结束训练、动画或拖动，再重建路线", "warning");
+        return false;
     }
+    CamProject project = state_.project;
+    RouteInitResult init_res = create_control_points_from_checkpoints(project);
+    if (!init_res.ok) {
+        if (action == RouteAction::Create)
+            QMessageBox::warning(this, QStringLiteral("创建路线失败"), QString::fromStdString(init_res.message));
+        appendLog("重建路线失败：" + init_res.message, "warning");
+        return false;
+    }
+    // A reset may preview a higher ratio but must not write it into the project.
+    auto fwd = action == RouteAction::Create
+        ? evaluate_project_forward(project)
+        : evaluate_forward_with_retry(project.control_points, build_route_params(project));
+    if (fwd.front_route.empty()) {
+        appendLog("重建路线失败，已保留原结果。" + fwd.geometry_error, "warning");
+        return false;
+    }
+    // A second click on Reset must not discard the trained route in Undo.
+    if (action == RouteAction::Create || !state_.route_created_from_checkpoints ||
+        !projects_numerically_equal(project, state_.project))
+        save_undo_snapshot(state_);
+    state_.project = std::move(project);
+    state_.training = {};
+    state_.has_valid_forward = true;
+    state_.forward_result = std::move(fwd);
+    state_.reverse_result.reset();
+    state_.reverse_stale = true;
+    ++state_.reverse_epoch;
+    state_.dirty = !projects_numerically_equal(state_.project, state_.baseline_project);
+    state_.route_created_from_checkpoints = true;
+    resetAnimation();
+    setCarReferenceView(false);
+    sim_status_label_->clear();
+    sim_status_label_->hide();
+    if (init_res.vc_angle_snapped)
+        appendLog("发车角度已按首段方向自动调整为 " + fmt_num(state_.project.vc_angle).toStdString() + "°");
+    return true;
+}
+
+void MainWindow::onResetCalculation() {
+    if (!rebuildRoute(RouteAction::Reset)) return;
+    syncUiFromState();
+    onFitViews();
+    appendLog("已重置计算，保留当前工程和参数。可按 Ctrl+Z 撤销。", "success");
+}
+
+void MainWindow::onCreateRouteFromCheckpoints() {
     const QString stem = file_name_edit_->text().trimmed();
     if (!validFileStem(stem)) {
         appendLog("创建失败：文件名不能为空或包含路径或非法字符", "warning");
         return;
     }
-    CamProject project = state_.project;
-    RouteInitResult init_res = create_control_points_from_checkpoints(project);
-    if (!init_res.ok) {
-        QMessageBox::warning(this, QStringLiteral("创建路线失败"), QString::fromStdString(init_res.message));
-        appendLog("创建路线失败: " + init_res.message, "warning");
-        return;
-    }
-    save_undo_snapshot(state_);
-    last_training_ms_ = 0;
-    state_.project = std::move(project);
-    ForwardResult fwd = evaluate_project_forward(state_.project);
-    state_.has_valid_forward = !fwd.front_route.empty();
-    state_.forward_result = std::move(fwd);
-    state_.reverse_stale = true;
-    ++state_.reverse_epoch;
-    state_.dirty = true;
-    state_.route_created_from_checkpoints = state_.has_valid_forward;
+    if (!rebuildRoute(RouteAction::Create)) return;
     QString error;
     for (const auto& diagnostic : lint_project(state_.project)) {
         if (diagnostic.severity == 1) {
@@ -1401,7 +1436,8 @@ bool MainWindow::beginDragPreview() {
     }
     resetAnimation();
     drag_snapshot_ = {true, state_.project, state_.forward_result,
-                      state_.has_valid_forward, state_.reverse_stale, state_.route_created_from_checkpoints};
+                      state_.has_valid_forward, state_.reverse_stale, state_.route_created_from_checkpoints,
+                      state_.training};
     return true;
 }
 
@@ -1542,6 +1578,9 @@ void MainWindow::onUndo() {
     if (state_.view_mode == 1) {
         state_.reverse_stale = true;
         reverse_debounce_timer_->start();
+    } else {
+        sim_status_label_->setText(QString::fromStdString(state_.training.status));
+        sim_status_label_->setVisible(!state_.training.status.empty());
     }
     resetAnimation();
     syncUiFromState();
@@ -1745,7 +1784,7 @@ void MainWindow::onStartAi() {
             // The project saves the next sampling density. Keep the geometry of the round just scored.
             displayLatestAiRound();
             if (initial_forward) state_.forward_result = std::move(initial_forward);
-            last_training_ms_ = training_clock_.elapsed();
+            state_.training.elapsed_ms = training_clock_.elapsed();
             training_refresh_timer_.stop();
             state_.ai_running = false;
             track_canvas_->setAiGradientStep(std::nullopt);
@@ -1779,7 +1818,8 @@ void MainWindow::onStartAi() {
                 : QStringLiteral("%1 | 保留第 %2 轮 | 本轮 %3 | 最佳 %4 | %5 线程").arg(result).arg(rounds)
                     .arg(res.score_history.back(), 0, 'g', 6).arg(res.best_score, 0, 'g', 6).arg(res.last_worker_threads)
                     + routeChangeNote(res.last_route_change, res.worst_visit_mm));
-            appendLog(sim_status_label_->text().toStdString(),
+            state_.training.status = sim_status_label_->text().toStdString();
+            appendLog(state_.training.status,
                       res.stop_reason == OptimizeStopReason::NoFiniteCandidate ? "warning" : "success");
             syncUiFromState();
         }, Qt::QueuedConnection);
@@ -1843,6 +1883,7 @@ void MainWindow::onToggleReverseMode() {
         if (!reverse_source_) return;
         state_.view_mode = 0;
         state_.project = reverse_source_->project;
+        state_.training = reverse_source_->training;
         state_.route_created_from_checkpoints = reverse_source_->route_created_from_checkpoints;
         state_.has_valid_forward = reverse_source_->has_valid_forward;
         state_.forward_result = reverse_source_->forward_result;

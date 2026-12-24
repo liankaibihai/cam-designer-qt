@@ -107,6 +107,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/gui/main.cpp")
     endif()
 
     if(BUILD_TESTING)
+        add_executable(cam_reset_tests tests/test_reset_calculation.cpp)
+        target_link_libraries(cam_reset_tests PRIVATE cam_widgets)
+        add_test(NAME reset_calculation COMMAND cam_reset_tests -platform offscreen)
+        set_tests_properties(reset_calculation PROPERTIES TIMEOUT 45)
+
         if(MATIO_INCLUDE_DIR AND MATIO_LIBRARY)
             add_executable(cam_format_tests tests/test_project_formats.cpp)
             target_include_directories(cam_format_tests PRIVATE ${MATIO_INCLUDE_DIR})

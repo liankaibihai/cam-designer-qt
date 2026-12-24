@@ -52,7 +52,7 @@ RouteInitResult create_control_points_from_checkpoints(CamProject& proj) {
     }
     size_t m = active.size();
     if (m < 3) {
-        res.message = "At least 3 active checkpoints are required to create a route";
+        res.message = "至少需要 3 个启用且权重大于 0 的打卡点";
         return res;
     }
 

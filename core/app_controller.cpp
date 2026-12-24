@@ -32,6 +32,7 @@ void save_undo_snapshot(AppState& state) {
     state.undo.has_valid_forward = state.has_valid_forward;
     state.undo.reverse_stale = state.reverse_stale;
     state.undo.route_created_from_checkpoints = state.route_created_from_checkpoints;
+    state.undo.training = state.training;
 }
 
 bool apply_undo(AppState& state) {
@@ -40,6 +41,7 @@ bool apply_undo(AppState& state) {
     }
     state.project = *state.undo.project;
     state.route_created_from_checkpoints = state.undo.route_created_from_checkpoints;
+    state.training = state.undo.training;
     state.forward_result = state.undo.forward_result;
     state.has_valid_forward = state.undo.has_valid_forward;
     state.reverse_result.reset();

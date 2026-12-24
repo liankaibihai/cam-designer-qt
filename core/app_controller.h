@@ -10,6 +10,11 @@ namespace cam {
 
 struct OptimizeProgress;
 
+struct TrainingSummary {
+    int64_t elapsed_ms = 0;
+    std::string status;
+};
+
 struct UndoSnapshot {
     bool valid = false;
     std::optional<CamProject> project;
@@ -17,6 +22,7 @@ struct UndoSnapshot {
     bool has_valid_forward = false;
     bool reverse_stale = false;
     bool route_created_from_checkpoints = false;
+    TrainingSummary training;
 };
 
 struct AppState {
@@ -42,6 +48,7 @@ struct AppState {
 
     bool ai_running = false;
     bool ai_cancel_requested = false;
+    TrainingSummary training;
     UndoSnapshot undo;
     std::vector<std::string> logs;
 
